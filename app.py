@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import hashlib
 import io
@@ -15,7 +16,12 @@ import streamlit as st
 from sklearn.decomposition import PCA
 
 import database
-from data_mining import cluster_campaigns, detect_anomalies, mine_sentiment_keywords
+from data_mining import (
+    cluster_campaigns,
+    detect_anomalies,
+    extract_keywords,
+    mine_sentiment_keywords,
+)
 from model import (
     engineer_features,
     normalize_campaign_data,
@@ -33,8 +39,8 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-NAVY = "#09090B"
-PALETTE = ["#09090B", "#3F3F46", "#71717A", "#A1A1AA", "#D4D4D8", "#52525B"]
+NAVY = "#1E3A8A"
+PALETTE = ["#1E3A8A", "#334155", "#64748B", "#94A3B8", "#CBD5E1", "#475569"]
 px.defaults.template = "plotly_white"
 px.defaults.color_discrete_sequence = PALETTE
 DATA_PATH = Path(__file__).with_name("social_media_marketing_data.csv")
@@ -75,24 +81,42 @@ st.markdown(
     """
     <style>
     :root {
-      --ink: #09090B;
-      --muted: #71717A;
-      --line: #E4E4E7;
-      --surface: #F8F9FA;
+      --ink: #0F172A;
+      --muted: #334155;
+      --line: #E2E8F0;
+      --surface: #F8FAFC;
     }
-    .stApp { background: #FFFFFF; color: var(--ink); }
+    .stApp { background: #F8FAFC; color: var(--ink); }
     [data-testid="stHeader"] { background: rgba(255,255,255,.92); }
     [data-testid="stSidebar"] { background: var(--surface); border-right: 1px solid var(--line); }
-    [data-testid="stSidebar"] * { color: var(--ink); }
+    [data-testid="stSidebar"] { color: var(--ink); }
+    [data-baseweb="tag"] {
+      background: #1E293B !important; color: #FFFFFF !important;
+      border: 1px solid #334155 !important; border-radius: 6px !important;
+    }
+    [data-baseweb="tag"] *,
+    [data-baseweb="tag"] span { color: #FFFFFF !important; }
+    [data-testid="stMultiSelect"] [data-baseweb="tag"] {
+      background: #F1F5F9 !important; color: #0F172A !important;
+      border: 1px solid #CBD5E1 !important;
+    }
+    [data-testid="stMultiSelect"] [data-baseweb="tag"] * {
+      color: #0F172A !important;
+    }
     [data-testid="stMarkdownContainer"] h1,
     [data-testid="stMarkdownContainer"] h2,
     [data-testid="stMarkdownContainer"] h3 { color: var(--ink); letter-spacing: -.025em; }
-    [data-testid="stCaptionContainer"], .stCaption { color: var(--muted); }
+    [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] *,
+    .stCaption,
+    [data-testid="stMarkdownContainer"] p { color: #334155; font-size: 14px; }
     [data-testid="stMetric"] {
       border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px;
       background: #FFFFFF; min-height: 100%;
     }
-    [data-testid="stMetricLabel"] { color: var(--muted); white-space: normal; }
+    [data-testid="stMetricLabel"] {
+      color: #0F172A !important; font-size: 14px !important;
+      white-space: normal; min-height: 2.4em;
+    }
     [data-testid="stMetricValue"] { color: var(--ink); overflow-wrap: anywhere; }
     [data-testid="stMetricDelta"] { color: var(--muted) !important; }
     [data-testid="stAlert"] {
@@ -100,11 +124,11 @@ st.markdown(
     }
     [data-testid="stAlert"] svg { filter: grayscale(1); }
     .stButton > button, .stDownloadButton > button {
-      background: var(--ink); color: #FFFFFF; border: 1px solid var(--ink);
+      background: #1E3A8A; color: #FFFFFF; border: 1px solid #1E3A8A;
       border-radius: 8px; min-height: 40px;
     }
     .stButton > button:hover, .stDownloadButton > button:hover {
-      background: #27272A; border-color: #27272A; color: #FFFFFF;
+      background: #334155; border-color: #334155; color: #FFFFFF;
     }
     [data-testid="stTabPanel"] {
       border: 1px solid var(--line); border-radius: 12px; padding: 20px;
@@ -137,6 +161,103 @@ st.markdown(
 @st.cache_data(show_spinner=False)
 def load_generated_data(path: str, modified: float) -> pd.DataFrame:
     return pd.read_csv(path)
+
+
+def _table_to_frame(rows: list[list[str]]) -> pd.DataFrame:
+    if not rows:
+        return pd.DataFrame()
+    headers = [str(value).strip() or f"Column_{index + 1}" for index, value in enumerate(rows[0])]
+    unique_headers = []
+    seen = {}
+    for header in headers:
+        count = seen.get(header, 0) + 1
+        seen[header] = count
+        unique_headers.append(header if count == 1 else f"{header}_{count}")
+    body = [
+        row[: len(unique_headers)] + [""] * max(0, len(unique_headers) - len(row))
+        for row in rows[1:]
+    ]
+    return pd.DataFrame(body, columns=unique_headers)
+
+
+def read_uploaded_dataset(payload: bytes, filename: str) -> pd.DataFrame:
+    """Read tabular data or extract text/table content from supported formats."""
+    extension = Path(filename).suffix.casefold()
+    if extension == ".csv":
+        try:
+            return pd.read_csv(io.BytesIO(payload), encoding="utf-8-sig")
+        except UnicodeDecodeError:
+            return pd.read_csv(io.BytesIO(payload), encoding="utf-16")
+    if extension in {".xlsx", ".xls"}:
+        return pd.read_excel(io.BytesIO(payload))
+    if extension == ".txt":
+        text = payload.decode("utf-8-sig", errors="replace")
+        sample = text[:8192]
+        try:
+            dialect = csv.Sniffer().sniff(sample, delimiters="\t,;|")
+            parsed = pd.read_csv(io.StringIO(text), sep=dialect.delimiter)
+            mapping = suggest_column_mapping(parsed)
+            recognized = sum(value is not None for value in mapping.values())
+            if parsed.shape[1] > 1 and recognized >= 2:
+                return parsed
+        except (csv.Error, pd.errors.ParserError, pd.errors.EmptyDataError):
+            pass
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if not lines:
+            raise ValueError("The text file contains no readable content.")
+        return pd.DataFrame({"Customer_Comment": lines})
+    if extension == ".docx":
+        from docx import Document
+
+        document = Document(io.BytesIO(payload))
+        table_frames = []
+        for table in document.tables:
+            rows = [
+                [cell.text.strip() for cell in row.cells]
+                for row in table.rows
+            ]
+            table_frame = _table_to_frame(rows)
+            if not table_frame.empty:
+                table_frames.append(table_frame)
+        if table_frames:
+            return pd.concat(table_frames, ignore_index=True, sort=False)
+        paragraphs = [
+            paragraph.text.strip()
+            for paragraph in document.paragraphs
+            if paragraph.text.strip()
+        ]
+        if not paragraphs:
+            raise ValueError("The Word document contains no text or tables.")
+        return pd.DataFrame({"Customer_Comment": paragraphs})
+    if extension == ".pptx":
+        from pptx import Presentation
+
+        presentation = Presentation(io.BytesIO(payload))
+        table_frames = []
+        slide_text = []
+        for slide_number, slide in enumerate(presentation.slides, start=1):
+            slide_lines = []
+            for shape in slide.shapes:
+                if getattr(shape, "has_table", False):
+                    rows = [
+                        [cell.text.strip() for cell in row.cells]
+                        for row in shape.table.rows
+                    ]
+                    table_frame = _table_to_frame(rows)
+                    if not table_frame.empty:
+                        table_frames.append(table_frame)
+                elif getattr(shape, "has_text_frame", False):
+                    value = shape.text.strip()
+                    if value:
+                        slide_lines.append(value)
+            if slide_lines:
+                slide_text.append(f"Slide {slide_number}: " + " | ".join(slide_lines))
+        if table_frames:
+            return pd.concat(table_frames, ignore_index=True, sort=False)
+        if not slide_text:
+            raise ValueError("The PowerPoint file contains no readable text or tables.")
+        return pd.DataFrame({"Customer_Comment": slide_text})
+    raise ValueError(f"Unsupported file format: {extension or 'unknown'}")
 
 
 def money(value: float, symbol: str = "$", exchange_rate: float = 1.0) -> str:
@@ -254,6 +375,29 @@ def build_copilot_summary(
     )
     clustered, profiles, silhouette = cluster_campaigns(frame, n_clusters=4)
     _, anomalies = detect_anomalies(clustered, z_threshold=z_threshold)
+    sentiment_labels = set(frame["Actual_Sentiment"].dropna().astype(str).str.casefold())
+    labeled_feedback = bool(sentiment_labels.intersection({"positive", "negative"}))
+    feedback_themes = {}
+    if "Customer_Comment" in frame:
+        if labeled_feedback:
+            for label in ["Positive", "Negative"]:
+                terms = extract_keywords(
+                    frame.loc[
+                        frame["Actual_Sentiment"].astype(str).str.casefold().eq(label.casefold()),
+                        "Customer_Comment",
+                    ],
+                    top_n=8,
+                )
+                feedback_themes[label.casefold()] = [
+                    {"keyword": str(row["Keyword"]), "score": float(row["Score"])}
+                    for _, row in terms.iterrows()
+                ]
+        else:
+            terms = extract_keywords(frame["Customer_Comment"], top_n=10)
+            feedback_themes["unlabeled_document_themes"] = [
+                {"keyword": str(row["Keyword"]), "score": float(row["Score"])}
+                for _, row in terms.iterrows()
+            ]
 
     def monetary(value: float) -> float | None:
         return (
@@ -336,6 +480,7 @@ def build_copilot_summary(
         "anomaly_count": int(len(anomalies)),
         "cluster_averages": cluster_rows,
         "cluster_silhouette_score": silhouette,
+        "feedback_themes": feedback_themes,
     }
 
 
@@ -408,6 +553,28 @@ def local_copilot_response(prompt: str, summary: dict) -> str:
             f"{strong_cluster['average_ctr_pct']:.2f}% CTR across "
             f"{strong_cluster['campaigns']} campaigns."
         )
+    feedback_themes = summary.get("feedback_themes", {})
+    if "unlabeled_document_themes" in feedback_themes:
+        terms = feedback_themes["unlabeled_document_themes"]
+        if terms:
+            lines.append(
+                "**Document text themes (unlabeled):** "
+                + ", ".join(term["keyword"] for term in terms[:8])
+                + ". These are recurring terms, not sentiment classifications."
+            )
+    elif feedback_themes and (
+        "feedback" in query or "comment" in query or "sentiment" in query
+    ):
+        positive = [
+            term["keyword"] for term in feedback_themes.get("positive", [])[:5]
+        ]
+        negative = [
+            term["keyword"] for term in feedback_themes.get("negative", [])[:5]
+        ]
+        lines.append(
+            f"**Feedback themes:** positive value drivers: {', '.join(positive) or 'not available'}; "
+            f"negative pain points: {', '.join(negative) or 'not available'}."
+        )
     if anomalies:
         lines.append(
             f"**Anomaly review:** {summary['anomaly_count']} high-priority flagged campaigns were detected; "
@@ -462,18 +629,32 @@ def ask_gemini(
     return response.text.strip()
 
 
-def render_text_mining(frame: pd.DataFrame) -> None:
-    st.subheader("Customer voice: value drivers and pain points")
-    positive_terms, negative_terms = mine_sentiment_keywords(frame)
+def render_text_mining(frame: pd.DataFrame, has_sentiment_labels: bool) -> None:
+    if has_sentiment_labels:
+        st.subheader("Customer voice: value drivers and pain points")
+        positive_terms, negative_terms = mine_sentiment_keywords(frame)
+    else:
+        st.subheader("Document text themes")
+        positive_terms = extract_keywords(frame["Customer_Comment"], top_n=12)
+        negative_terms = pd.DataFrame(columns=["Keyword", "Score"])
     col_a, col_b = st.columns(2)
     for column, title, terms, color in [
         (col_a, "Positive value drivers", positive_terms, "#3F3F46"),
         (col_b, "Negative pain points", negative_terms, "#71717A"),
     ]:
         with column:
-            st.markdown(f"**{title}**")
+            display_title = (
+                "All-text themes (not sentiment-labeled)"
+                if not has_sentiment_labels and title == "Positive value drivers"
+                else title
+            )
+            st.markdown(f"**{display_title}**")
             if terms.empty:
-                st.info("No comments with usable sentiment labels are available.")
+                st.info(
+                    "No comments with usable sentiment labels are available."
+                    if has_sentiment_labels
+                    else "No extractable text themes are available."
+                )
                 continue
             chart = px.bar(
                 terms,
@@ -511,12 +692,17 @@ def render_sentiment_analyzer(sentiment_model) -> None:
         height=110,
     )
     if st.button("Analyze sentiment", type="primary"):
-        if sentiment_model is None:
-            st.error("The sentiment model could not be trained from the selected data.")
-        elif not text.strip():
+        if not text.strip():
             st.warning("Enter a comment or choose a sample preset.")
         else:
-            prediction, confidence, keywords = predict_sentiment(sentiment_model, text)
+            if sentiment_model is None:
+                prediction, confidence, keywords = lexical_sentiment(text)
+                st.caption(
+                    "Unlabeled document mode uses a transparent local keyword heuristic; "
+                    "confidence is indicative, not a trained-model probability."
+                )
+            else:
+                prediction, confidence, keywords = predict_sentiment(sentiment_model, text)
             st.metric("Predicted sentiment", prediction, f"{confidence:.1%} confidence")
             st.caption(
                 "Influential matched words: "
@@ -531,7 +717,33 @@ def activate_saved_study() -> None:
         st.session_state["data_source_mode"] = "Generated sample data"
 
 
-st.title("Enterprise Digital Marketing Intelligence Workbench")
+def lexical_sentiment(text: str) -> tuple[str, float, list[str]]:
+    """Provide a transparent fallback for unlabeled documents."""
+    positive_terms = {
+        "amazing", "best", "easy", "excellent", "fast", "good", "great",
+        "helpful", "love", "perfect", "reliable", "responsive", "value",
+    }
+    negative_terms = {
+        "bad", "broken", "confusing", "crash", "difficult", "expensive",
+        "frustrating", "hard", "issue", "late", "missing", "poor", "slow",
+    }
+    words = [word.strip(".,!?;:()[]{}\"'").casefold() for word in text.split()]
+    positive = [word for word in words if word in positive_terms]
+    negative = [word for word in words if word in negative_terms]
+    difference = len(positive) - len(negative)
+    if difference > 0:
+        return "Positive", min(0.55 + 0.1 * difference, 0.95), positive[:5]
+    if difference < 0:
+        return "Negative", min(0.55 + 0.1 * abs(difference), 0.95), negative[:5]
+    return "Neutral", 0.5, (positive + negative)[:5]
+
+
+st.markdown(
+    '<h1 style="font-size:2rem;font-weight:750;letter-spacing:.025em;'
+    'color:#0F172A;margin-bottom:.3rem;">'
+    "ENTERPRISE DIGITAL MARKETING INTELLIGENCE WORKBENCH</h1>",
+    unsafe_allow_html=True,
+)
 st.caption(
     "A decision-support portfolio combining campaign performance, data mining, "
     "predictive analytics, and customer voice."
@@ -600,7 +812,11 @@ with st.sidebar:
     uploaded_file = None
     uploaded_bytes = None
     if data_source == "Upload custom CSV":
-        uploaded_file = st.file_uploader("Upload campaign CSV", type=["csv"])
+        uploaded_file = st.file_uploader(
+            "Upload campaign or text document",
+            type=["csv", "xlsx", "xls", "txt", "docx", "pptx"],
+            help="Tabular files are mapped to campaign fields; documents and plain text become comment rows.",
+        )
         if uploaded_file is not None:
             uploaded_bytes = uploaded_file.getvalue()
             upload_hash = hashlib.sha256(uploaded_bytes).hexdigest()
@@ -644,7 +860,7 @@ if data_source == "Upload custom CSV" and uploaded_file is None:
 
 try:
     if data_source == "Upload custom CSV":
-        raw_data = pd.read_csv(io.BytesIO(uploaded_bytes))
+        raw_data = read_uploaded_dataset(uploaded_bytes, uploaded_file.name)
         source_name = uploaded_file.name
     elif data_source == "Saved study":
         saved_study = database.load_study(active_study_id)
@@ -665,6 +881,7 @@ except (
     pd.errors.ParserError,
     OSError,
     ValueError,
+    ImportError,
 ) as error:
     st.error(f"Could not read the selected CSV: {error}")
     st.stop()
@@ -1267,7 +1484,7 @@ with tabs[2]:
         )
 
     if schema_flags["text_available"]:
-        render_text_mining(filtered)
+        render_text_mining(filtered, schema_flags["sentiment_available"])
     else:
         st.caption("Text mining is hidden because this dataset has no customer-comment column.")
 

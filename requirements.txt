@@ -5,3 +5,7 @@ plotly
 scikit-learn
 scipy
 google-genai
+openpyxl
+xlrd
+python-docx
+python-pptx
