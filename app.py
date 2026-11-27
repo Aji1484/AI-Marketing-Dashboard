@@ -1,0 +1,1272 @@
+"""Executive-ready Streamlit workbench for social marketing analytics."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
+from sklearn.decomposition import PCA
+
+from data_mining import cluster_campaigns, detect_anomalies, mine_sentiment_keywords
+from model import (
+    engineer_features,
+    predict_conversion,
+    predict_sentiment,
+    train_conversion_model,
+    train_sentiment_model,
+    validate_schema,
+)
+
+st.set_page_config(
+    page_title="Marketing Intelligence Workbench",
+    page_icon="📊",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+NAVY = "#1E3A8A"
+PALETTE = px.colors.qualitative.Safe
+DATA_PATH = Path(__file__).with_name("social_media_marketing_data.csv")
+CURRENCIES = {
+    "USD ($)": (1.0, "$"),
+    "INR (₹)": (83.5, "₹"),
+    "EUR (€)": (0.92, "€"),
+    "GBP (£)": (0.79, "£"),
+    "AED (د.إ)": (3.6725, "د.إ "),
+    "SGD (S$)": (1.35, "S$"),
+    "JPY (¥)": (150.0, "¥"),
+}
+MONETARY_COLUMNS = ["Ad_Spend", "Revenue", "CPC", "CPA/CAC"]
+
+
+@st.cache_data(show_spinner=False)
+def load_generated_data(path: str, modified: float) -> pd.DataFrame:
+    return pd.read_csv(path)
+
+
+def money(value: float, symbol: str = "$", exchange_rate: float = 1.0) -> str:
+    return (
+        "N/A"
+        if not np.isfinite(value)
+        else f"{symbol}{value * exchange_rate:,.2f}"
+    )
+
+
+def convert_money_columns(
+    frame: pd.DataFrame, exchange_rate: float
+) -> pd.DataFrame:
+    """Convert monetary presentation columns without changing analysis inputs."""
+    converted = frame.copy()
+    for column in MONETARY_COLUMNS:
+        if column in converted.columns:
+            converted[column] = converted[column] * exchange_rate
+    return converted
+
+
+def display_money(value: float | None, symbol: str) -> str:
+    return "N/A" if value is None or not np.isfinite(value) else f"{symbol}{value:,.2f}"
+
+
+def label_currency_columns(frame: pd.DataFrame, currency_label: str) -> pd.DataFrame:
+    short_code = currency_label.split(" ")[0]
+    return frame.rename(
+        columns={
+            column: f"{column} ({short_code})"
+            for column in MONETARY_COLUMNS
+            if column in frame.columns
+        }
+    )
+
+
+def safe_ratio(numerator: float, denominator: float) -> float:
+    return numerator / denominator if denominator else 0.0
+
+
+def summarize(frame: pd.DataFrame) -> dict[str, float]:
+    spend = frame["Ad_Spend"].sum()
+    revenue = frame["Revenue"].sum()
+    conversions = frame["Conversions"].sum()
+    return {
+        "impressions": float(frame["Impressions"].sum()),
+        "ad_spend": float(spend),
+        "revenue": float(revenue),
+        "ctr": safe_ratio(frame["Clicks"].sum(), frame["Impressions"].sum()) * 100,
+        "conversions": float(conversions),
+        "cac": safe_ratio(spend, conversions) if conversions else float("nan"),
+        "roas": safe_ratio(revenue, spend),
+        "roi": safe_ratio(revenue - spend, spend) * 100,
+    }
+
+
+def percent_delta(current: float, previous: float) -> str | None:
+    if not np.isfinite(current) or not np.isfinite(previous) or previous == 0:
+        return None
+    return f"{(current - previous) / abs(previous) * 100:+.1f}% vs prior period"
+
+
+def apply_dimensions(
+    frame: pd.DataFrame,
+    platforms: list[str],
+    campaign_types: list[str],
+    audiences: list[str],
+    regions: list[str],
+) -> pd.DataFrame:
+    mask = (
+        frame["Platform"].isin(platforms)
+        & frame["Campaign_Type"].isin(campaign_types)
+        & frame["Target_Audience"].isin(audiences)
+        & frame["Region"].isin(regions)
+    )
+    return frame.loc[mask].copy()
+
+
+def build_copilot_summary(
+    frame: pd.DataFrame,
+    z_threshold: float,
+    currency_label: str,
+    currency_symbol: str,
+    exchange_rate: float,
+) -> dict:
+    """Build a compact, aggregate-only context from the active filtered view."""
+    kpis = summarize(frame)
+    spend = frame["Ad_Spend"].sum()
+    revenue = frame["Revenue"].sum()
+    platform = frame.groupby("Platform").agg(
+        spend=("Ad_Spend", "sum"),
+        revenue=("Revenue", "sum"),
+        conversions=("Conversions", "sum"),
+    )
+    platform["roi_pct"] = np.where(
+        platform["spend"] > 0,
+        (platform["revenue"] - platform["spend"]) / platform["spend"] * 100,
+        0,
+    )
+    platform["cac"] = np.divide(
+        platform["spend"],
+        platform["conversions"],
+        out=np.full(len(platform), np.nan),
+        where=platform["conversions"].to_numpy() > 0,
+    )
+    audience = frame.groupby("Target_Audience").agg(
+        spend=("Ad_Spend", "sum"),
+        revenue=("Revenue", "sum"),
+        conversions=("Conversions", "sum"),
+    )
+    audience["roi_pct"] = np.where(
+        audience["spend"] > 0,
+        (audience["revenue"] - audience["spend"]) / audience["spend"] * 100,
+        0,
+    )
+    clustered, profiles, silhouette = cluster_campaigns(frame, n_clusters=4)
+    _, anomalies = detect_anomalies(clustered, z_threshold=z_threshold)
+
+    def monetary(value: float) -> float | None:
+        return (
+            float(value * exchange_rate)
+            if np.isfinite(value)
+            else None
+        )
+
+    def metric_record(index: str, values: pd.Series) -> dict:
+        return {
+            "segment": str(index),
+            "spend": monetary(values["spend"]),
+            "revenue": monetary(values["revenue"]),
+            "conversions": int(values["conversions"]),
+            "roi_pct": float(values["roi_pct"]),
+            **(
+                {"cac": monetary(values["cac"])}
+                if "cac" in values.index
+                else {}
+            ),
+        }
+
+    platform_rows = [
+        metric_record(str(name), values)
+        for name, values in platform.iterrows()
+    ]
+    audience_rows = [
+        metric_record(str(name), values)
+        for name, values in audience.iterrows()
+    ]
+    cluster_rows = []
+    for _, row in profiles.iterrows():
+        cluster_rows.append(
+            {
+                "cluster": str(row["Cluster_Label"]),
+                "campaigns": int(row["Campaigns"]),
+                "average_spend": monetary(row["Average_Spend"]),
+                "average_revenue": monetary(row["Average_Revenue"]),
+                "average_cac": monetary(row["Average_CAC"]),
+                "average_ctr_pct": float(row["Average_CTR"]),
+                "average_roi_pct": float(row["Average_ROI"]),
+                "dominant_platform": str(row["Dominant_Platform"]),
+            }
+        )
+    anomaly_rows = []
+    for _, row in anomalies.head(10).iterrows():
+        anomaly_rows.append(
+            {
+                "campaign_id": str(row["Campaign_ID"]),
+                "platform": str(row["Platform"]),
+                "campaign_type": str(row["Campaign_Type"]),
+                "anomaly_type": str(row["Anomaly_Type"]),
+                "spend": monetary(row["Ad_Spend"]),
+                "cac": monetary(row["CPA/CAC"]),
+                "roas": float(row["ROAS"]),
+                "roi_pct": float(row["ROI (%)"]),
+            }
+        )
+    return {
+        "active_filter_summary": {
+            "campaign_rows": int(len(frame)),
+            "date_from": str(frame["Date"].min().date()),
+            "date_to": str(frame["Date"].max().date()),
+            "currency": currency_label,
+            "currency_note": "Amounts are converted from USD using the app's fixed illustrative exchange rate.",
+        },
+        "kpis": {
+            "total_impressions": int(kpis["impressions"]),
+            "aggregate_ctr_pct": float(kpis["ctr"]),
+            "total_conversions": int(kpis["conversions"]),
+            "customer_acquisition_cost": monetary(kpis["cac"]),
+            "ad_spend": monetary(spend),
+            "revenue": monetary(revenue),
+            "roas": float(kpis["roas"]),
+            "roi_pct": float(kpis["roi"]),
+        },
+        "platform_breakdown": platform_rows,
+        "audience_breakdown": audience_rows,
+        "top_anomalies": anomaly_rows,
+        "anomaly_count": int(len(anomalies)),
+        "cluster_averages": cluster_rows,
+        "cluster_silhouette_score": silhouette,
+    }
+
+
+def local_copilot_response(prompt: str, summary: dict) -> str:
+    """Answer common executive questions with deterministic filtered-data analysis."""
+    platforms = summary["platform_breakdown"]
+    audiences = summary["audience_breakdown"]
+    clusters = summary["cluster_averages"]
+    anomalies = summary["top_anomalies"]
+    kpis = summary["kpis"]
+    symbol = CURRENCIES[summary["active_filter_summary"]["currency"]][1]
+    query = prompt.casefold()
+    lines = [
+        f"**Filtered view:** {summary['active_filter_summary']['campaign_rows']:,} campaigns, "
+        f"{summary['active_filter_summary']['date_from']} to {summary['active_filter_summary']['date_to']}.",
+        f"**Overall:** spend {display_money(kpis['ad_spend'], symbol)}, "
+        f"revenue {display_money(kpis['revenue'], symbol)}, "
+        f"ROAS {kpis['roas']:.2f}x, ROI {kpis['roi_pct']:.1f}%, "
+        f"CAC {display_money(kpis['customer_acquisition_cost'], symbol)}.",
+    ]
+    if platforms:
+        best = max(platforms, key=lambda row: row["roi_pct"])
+        worst_cac = max(
+            (row for row in platforms if row["cac"] is not None),
+            key=lambda row: row["cac"],
+            default=None,
+        )
+        weakest = min(platforms, key=lambda row: row["roi_pct"])
+        lines.append(
+            f"**Channel drivers:** {best['segment']} has the strongest aggregate ROI "
+            f"({best['roi_pct']:.1f}%). {weakest['segment']} is lowest at "
+            f"{weakest['roi_pct']:.1f}% ROI."
+        )
+        if worst_cac:
+            lines.append(
+                f"**CAC watch:** {worst_cac['segment']} has the highest platform CAC "
+                f"({display_money(worst_cac['cac'], symbol)}). "
+                "Review audience mix, bid strategy, and conversion quality before reallocating."
+            )
+        if "budget" in query or "leak" in query or "cac" in query:
+            lines.append(
+                f"Platform spend is led by {max(platforms, key=lambda row: row['spend'])['segment']}. "
+                "Prioritize a controlled test budget shift and compare incremental conversions rather than relying on historical ROAS alone."
+            )
+    if audiences:
+        best_audience = max(audiences, key=lambda row: row["revenue"])
+        lines.append(
+            f"**Audience performance:** {best_audience['segment']} contributes the most "
+            f"revenue ({display_money(best_audience['revenue'], symbol)}); "
+            f"its aggregate ROI is {best_audience['roi_pct']:.1f}%."
+        )
+        if "audience" in query or "compare" in query:
+            ranked_audiences = sorted(
+                audiences, key=lambda row: row["revenue"], reverse=True
+            )
+            lines.append(
+                "**Audience comparison:** "
+                + "; ".join(
+                    f"{row['segment']}: {display_money(row['revenue'], symbol)} revenue, "
+                    f"{row['roi_pct']:.1f}% ROI"
+                    for row in ranked_audiences
+                )
+                + "."
+            )
+    if clusters and ("cluster" in query or "segment" in query or "driver" in query):
+        strong_cluster = max(clusters, key=lambda row: row["average_roi_pct"])
+        lines.append(
+            f"**Mined segment:** {strong_cluster['cluster']} averages "
+            f"{strong_cluster['average_roi_pct']:.1f}% ROI and "
+            f"{strong_cluster['average_ctr_pct']:.2f}% CTR across "
+            f"{strong_cluster['campaigns']} campaigns."
+        )
+    if anomalies:
+        lines.append(
+            f"**Anomaly review:** {summary['anomaly_count']} high-priority flagged campaigns were detected; "
+            f"up to {len(anomalies)} are summarized "
+            "below. Treat flags as investigation leads, not automatic evidence of poor performance."
+        )
+        for row in anomalies[:3]:
+            lines.append(
+                f"- {row['campaign_id']} ({row['platform']}): {row['anomaly_type']}; "
+                f"CAC {display_money(row['cac'], symbol)}, "
+                f"ROAS {row['roas']:.2f}x."
+            )
+    if "board" in query or "executive" in query or "summary" in query:
+        lines.append(
+            "**Board takeaway:** protect efficient channels while validating scale with "
+            "incrementality tests; investigate high-CAC anomalies and monitor conversion quality."
+        )
+    lines.append(
+        "_Demo Mode: these recommendations are generated locally from the currently "
+        "filtered data. Add a Gemini API key in the sidebar for conversational LLM reasoning._"
+    )
+    return "\n\n".join(lines)
+
+
+def ask_gemini(
+    api_key: str, prompt: str, summary: dict, history: list[dict[str, str]]
+) -> str:
+    """Request a grounded answer using only aggregate metrics and recent chat turns."""
+    from google import genai
+
+    client = genai.Client(api_key=api_key)
+    conversation = "\n".join(
+        f"{message['role'].upper()}: {message['content']}"
+        for message in history[-6:]
+    )
+    contents = (
+        "You are an executive marketing analytics co-pilot. Answer only from the "
+        "provided filtered-data summary and conversation. Do not invent missing "
+        "facts. Distinguish observed metrics from hypotheses, mention material "
+        "limitations, and give concise actionable recommendations. Monetary "
+        "amounts in the summary are already converted to its selected currency.\n\n"
+        f"FILTERED DATA SUMMARY JSON:\n{json.dumps(summary, ensure_ascii=False, allow_nan=False)}\n\n"
+        f"RECENT CONVERSATION:\n{conversation or '(none)'}\n\n"
+        f"ANALYST QUESTION:\n{prompt}"
+    )
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=contents,
+    )
+    if not response.text or not response.text.strip():
+        raise ValueError("Gemini returned an empty response.")
+    return response.text.strip()
+
+
+st.title("Enterprise Digital Marketing Intelligence Workbench")
+st.caption(
+    "A decision-support portfolio combining campaign performance, data mining, "
+    "predictive analytics, and customer voice."
+)
+
+with st.sidebar:
+    st.header("Analyst Controls")
+    currency_label = st.selectbox("Display currency", list(CURRENCIES))
+    exchange_rate, currency_symbol = CURRENCIES[currency_label]
+    gemini_api_key = st.text_input(
+        "Google Gemini API key (optional)",
+        type="password",
+        help="Used only when you submit a co-pilot prompt. The filtered aggregate summary and prompt are sent to Gemini.",
+    )
+    data_source = st.radio(
+        "Data source",
+        ["Generated sample data", "Upload custom CSV"],
+        help="Custom files must contain all 14 documented source columns.",
+    )
+    uploaded_file = None
+    if data_source == "Upload custom CSV":
+        uploaded_file = st.file_uploader("Upload campaign CSV", type=["csv"])
+
+if data_source == "Upload custom CSV" and uploaded_file is None:
+    st.info("Upload a CSV in the sidebar, or switch to the generated sample dataset.")
+    st.stop()
+
+try:
+    if data_source == "Upload custom CSV":
+        source_data = pd.read_csv(uploaded_file)
+    else:
+        if not DATA_PATH.exists():
+            st.error("Sample data is missing. Run `python generate_sample_data.py` first.")
+            st.stop()
+        source_data = load_generated_data(
+            str(DATA_PATH), DATA_PATH.stat().st_mtime
+        )
+except (
+    UnicodeDecodeError,
+    pd.errors.EmptyDataError,
+    pd.errors.ParserError,
+    OSError,
+    ValueError,
+) as error:
+    st.error(f"Could not read the selected CSV: {error}")
+    st.stop()
+
+schema_errors = validate_schema(source_data)
+if schema_errors:
+    st.error("The selected dataset does not meet the required schema.")
+    for issue in schema_errors:
+        st.write(f"- {issue}")
+    st.stop()
+
+source_data["Date"] = pd.to_datetime(source_data["Date"], errors="coerce")
+numeric_columns = [
+    "Impressions",
+    "Clicks",
+    "Engagement_Count",
+    "Ad_Spend",
+    "Conversions",
+    "Revenue",
+]
+for numeric_column in numeric_columns:
+    source_data[numeric_column] = pd.to_numeric(
+        source_data[numeric_column], errors="coerce"
+    )
+source_data[numeric_columns] = source_data[numeric_columns].replace(
+    [np.inf, -np.inf], np.nan
+)
+source_row_count = len(source_data)
+source_data = source_data.dropna(
+    subset=[
+        "Date",
+        "Impressions",
+        "Clicks",
+        "Engagement_Count",
+        "Ad_Spend",
+        "Conversions",
+        "Revenue",
+    ]
+).copy()
+if len(source_data) < source_row_count:
+    st.info(
+        f"Excluded {source_row_count - len(source_data):,} row(s) with invalid dates "
+        "or non-numeric campaign metrics."
+    )
+if source_data.empty:
+    st.error("No rows remain after parsing dates and numeric campaign metrics.")
+    st.stop()
+source_data["Customer_Comment"] = source_data["Customer_Comment"].fillna("").astype(str)
+source_data["Actual_Sentiment"] = source_data["Actual_Sentiment"].fillna("Unknown").astype(str)
+full_data = engineer_features(source_data)
+
+with st.sidebar:
+    st.subheader("Dimensions")
+    min_date = full_data["Date"].min().date()
+    max_date = full_data["Date"].max().date()
+    default_start = max(
+        min_date, (pd.Timestamp(max_date) - pd.Timedelta(days=179)).date()
+    )
+    date_range = st.date_input(
+        "Date range",
+        value=(default_start, max_date),
+        min_value=min_date,
+        max_value=max_date,
+    )
+    dimension_options = {
+        "Platform": sorted(full_data["Platform"].dropna().astype(str).unique()),
+        "Campaign type": sorted(full_data["Campaign_Type"].dropna().astype(str).unique()),
+        "Target audience": sorted(full_data["Target_Audience"].dropna().astype(str).unique()),
+        "Region": sorted(full_data["Region"].dropna().astype(str).unique()),
+    }
+    selected_platforms = st.multiselect(
+        "Platform", dimension_options["Platform"], default=dimension_options["Platform"]
+    )
+    selected_types = st.multiselect(
+        "Campaign type",
+        dimension_options["Campaign type"],
+        default=dimension_options["Campaign type"],
+    )
+    selected_audiences = st.multiselect(
+        "Target audience",
+        dimension_options["Target audience"],
+        default=dimension_options["Target audience"],
+    )
+    selected_regions = st.multiselect(
+        "Region", dimension_options["Region"], default=dimension_options["Region"]
+    )
+    roi_max = max(
+        1_000.0,
+        float(np.ceil(full_data["ROI (%)"].max() / 100) * 100),
+    )
+    min_roi = st.slider(
+        "Minimum ROI (%)",
+        min_value=-100.0,
+        max_value=roi_max,
+        value=-100.0,
+        step=5.0,
+    )
+    z_threshold = st.slider(
+        "Outlier sensitivity (Z-score)",
+        min_value=1.5,
+        max_value=5.0,
+        value=2.5,
+        step=0.1,
+    )
+    exclude_anomalies = st.toggle(
+        "Exclude statistical anomalies", value=False
+    )
+
+if isinstance(date_range, tuple) and len(date_range) == 2:
+    start_date, end_date = date_range
+else:
+    start_date = end_date = date_range
+date_mask = full_data["Date"].dt.date.between(start_date, end_date)
+dimensional_data = apply_dimensions(
+    full_data,
+    selected_platforms,
+    selected_types,
+    selected_audiences,
+    selected_regions,
+)
+filtered = dimensional_data.loc[date_mask & (dimensional_data["ROI (%)"] >= min_roi)].copy()
+
+# Enrichment is applied to the export view, while dashboard filters remain responsive.
+clustered_full, _, _ = cluster_campaigns(full_data, n_clusters=4)
+analyzed_full, _ = detect_anomalies(clustered_full, z_threshold=z_threshold)
+try:
+    conversion_model = train_conversion_model(source_data)
+    conversion_predictions = predict_conversion(conversion_model, analyzed_full)
+    analyzed_full[conversion_predictions.columns] = conversion_predictions
+except (ValueError, KeyError) as error:
+    conversion_model = None
+    st.warning(f"Conversion model unavailable: {error}")
+    analyzed_full["Predicted_Conversion"] = "Unavailable"
+    analyzed_full["High_Conversion_Probability"] = np.nan
+
+try:
+    sentiment_model = train_sentiment_model(source_data)
+except (ValueError, KeyError) as error:
+    sentiment_model = None
+    st.warning(f"Sentiment model unavailable: {error}")
+
+if exclude_anomalies:
+    anomaly_indices = analyzed_full.index[analyzed_full["Anomaly_Flag"]]
+    filtered = filtered.loc[~filtered.index.isin(anomaly_indices)].copy()
+if filtered.empty:
+    st.warning("No campaigns match the current sidebar filters.")
+    st.stop()
+
+export_data = analyzed_full.loc[
+    analyzed_full.index.isin(filtered.index)
+].copy()
+if exclude_anomalies:
+    export_data = export_data.loc[~export_data["Anomaly_Flag"]]
+display_filtered = convert_money_columns(filtered, exchange_rate)
+display_export = label_currency_columns(
+    convert_money_columns(export_data, exchange_rate), currency_label
+)
+with st.sidebar:
+    st.download_button(
+        "Download filtered + enriched CSV",
+        data=display_export.to_csv(index=False).encode("utf-8"),
+        file_name="marketing_campaigns_enriched.csv",
+        mime="text/csv",
+        width="stretch",
+    )
+    st.caption(f"Amounts converted from USD at a fixed illustrative rate for {currency_label}.")
+    st.caption(f"{len(filtered):,} campaigns in current view")
+
+tabs = st.tabs(
+    [
+        "Executive Overview",
+        "Funnel & Channel Analytics",
+        "Data Mining Studio",
+        "AI & What-If Simulator",
+        "Data Explorer & Audit",
+        "🤖 AI Analyst Co-Pilot",
+    ]
+)
+
+with tabs[0]:
+    st.header("Executive Overview")
+    current_summary = summarize(filtered)
+    duration_days = max(1, (end_date - start_date).days + 1)
+    prior_start = (pd.Timestamp(start_date) - pd.Timedelta(days=duration_days)).date()
+    prior_end = (pd.Timestamp(start_date) - pd.Timedelta(days=1)).date()
+    prior_dates = full_data["Date"].dt.date.between(prior_start, prior_end)
+    previous = apply_dimensions(
+        full_data,
+        selected_platforms,
+        selected_types,
+        selected_audiences,
+        selected_regions,
+    ).loc[prior_dates]
+    previous = previous.loc[previous["ROI (%)"] >= min_roi]
+    if exclude_anomalies:
+        anomaly_indices = analyzed_full.index[analyzed_full["Anomaly_Flag"]]
+        previous = previous.loc[~previous.index.isin(anomaly_indices)]
+    prior_summary = summarize(previous) if not previous.empty else {}
+
+    metrics = [
+        ("Total Impressions", "impressions", lambda value: f"{value:,.0f}"),
+        (
+            "Total Ad Spend",
+            "ad_spend",
+            lambda value: money(value, currency_symbol, exchange_rate),
+        ),
+        (
+            "Total Revenue",
+            "revenue",
+            lambda value: money(value, currency_symbol, exchange_rate),
+        ),
+        ("Avg CTR", "ctr", lambda value: f"{value:.2f}%"),
+        ("Total Conversions", "conversions", lambda value: f"{value:,.0f}"),
+        (
+            "Customer Acquisition Cost",
+            "cac",
+            lambda value: money(value, currency_symbol, exchange_rate),
+        ),
+        ("Return on Ad Spend", "roas", lambda value: f"{value:.2f}x"),
+        ("Overall Marketing ROI", "roi", lambda value: f"{value:.1f}%"),
+    ]
+    for row_start in range(0, len(metrics), 4):
+        metric_columns = st.columns(4)
+        for column, (label, key, formatter) in zip(
+            metric_columns, metrics[row_start : row_start + 4]
+        ):
+            delta = (
+                percent_delta(current_summary[key], prior_summary[key])
+                if prior_summary
+                else None
+            )
+            column.metric(
+                label,
+                formatter(current_summary[key]),
+                delta=delta,
+                delta_color="inverse" if key == "cac" else "normal",
+            )
+    if not prior_summary:
+        st.caption("Period-over-period deltas appear when the immediately preceding period has data.")
+
+    st.subheader("Weekly investment, revenue & conversion trend")
+    weekly = (
+        filtered.set_index("Date")
+        .resample("W")
+        .agg(Ad_Spend=("Ad_Spend", "sum"), Revenue=("Revenue", "sum"), Conversions=("Conversions", "sum"))
+        .reset_index()
+        .sort_values("Date")
+    )
+    weekly["Spend_MA"] = weekly["Ad_Spend"].rolling(4, min_periods=1).mean()
+    weekly["Revenue_MA"] = weekly["Revenue"].rolling(4, min_periods=1).mean()
+    for column in ["Ad_Spend", "Revenue", "Spend_MA", "Revenue_MA"]:
+        weekly[column] *= exchange_rate
+    trend = go.Figure()
+    trend.add_trace(go.Scatter(x=weekly["Date"], y=weekly["Ad_Spend"], name="Ad spend", mode="lines"))
+    trend.add_trace(go.Scatter(x=weekly["Date"], y=weekly["Revenue"], name="Revenue", mode="lines"))
+    trend.add_trace(go.Scatter(x=weekly["Date"], y=weekly["Spend_MA"], name="Spend 4-week MA", line={"dash": "dot"}))
+    trend.add_trace(go.Scatter(x=weekly["Date"], y=weekly["Revenue_MA"], name="Revenue 4-week MA", line={"dash": "dot"}))
+    trend.add_trace(
+        go.Scatter(
+            x=weekly["Date"],
+            y=weekly["Conversions"],
+            name="Conversions",
+            yaxis="y2",
+            mode="lines+markers",
+            line={"color": "#F97316"},
+        )
+    )
+    trend.update_layout(
+        template="plotly_white",
+        xaxis_title="Week",
+        yaxis_title=f"Spend / revenue ({currency_label})",
+        yaxis={"tickprefix": currency_symbol},
+        yaxis2={"title": "Conversions", "overlaying": "y", "side": "right"},
+        legend={"orientation": "h", "y": 1.12},
+        margin={"t": 55},
+    )
+    st.plotly_chart(trend, width="stretch")
+
+    col_a, col_b = st.columns(2)
+    with col_a:
+        st.subheader("Platform performance")
+        platform_summary = display_filtered.groupby("Platform", as_index=False).agg(
+            Revenue=("Revenue", "sum"),
+            Ad_Spend=("Ad_Spend", "sum"),
+            Conversions=("Conversions", "sum"),
+        )
+        platform_summary = platform_summary.rename(
+            columns={
+                "Revenue": f"Revenue ({currency_label})",
+                "Ad_Spend": f"Ad Spend ({currency_label})",
+            }
+        )
+        long_platform = platform_summary.melt(
+            id_vars="Platform", var_name="Metric", value_name="Value"
+        )
+        chart = px.bar(
+            long_platform,
+            x="Platform",
+            y="Value",
+            color="Metric",
+            barmode="group",
+            color_discrete_sequence=[NAVY, "#38BDF8", "#F97316"],
+        )
+        chart.update_layout(template="plotly_white", legend_title="")
+        chart.update_yaxes(title=f"Amount in {currency_label} / conversions")
+        st.plotly_chart(chart, width="stretch")
+    with col_b:
+        st.subheader("Investment hierarchy")
+        tree = display_filtered.groupby(
+            ["Platform", "Campaign_Type", "Target_Audience"], as_index=False
+        ).agg(Ad_Spend=("Ad_Spend", "sum"), **{"ROI (%)": ("ROI (%)", "mean")})
+        chart = px.treemap(
+            tree,
+            path=["Platform", "Campaign_Type", "Target_Audience"],
+            values="Ad_Spend",
+            color="ROI (%)",
+            color_continuous_scale="RdYlGn",
+            hover_data={"Ad_Spend": ":,.2f", "ROI (%)": ":.1f"},
+        )
+        chart.update_traces(
+            hovertemplate=(
+                "%{label}<br>Ad Spend: "
+                + currency_symbol
+                + "%{value:,.2f}<extra></extra>"
+            )
+        )
+        chart.update_layout(margin={"t": 15, "l": 5, "r": 5, "b": 5})
+        st.plotly_chart(chart, width="stretch")
+
+    st.subheader("Automated executive recommendations")
+    platform_rollup = filtered.groupby("Platform").agg(
+        roi=("ROI (%)", "mean"), cac=("CPA/CAC", "mean"), spend=("Ad_Spend", "sum")
+    )
+    audience_rollup = filtered.groupby("Target_Audience").agg(
+        roi=("ROI (%)", "mean"), revenue=("Revenue", "sum")
+    )
+    if not platform_rollup.empty and not audience_rollup.empty:
+        best_platform = platform_rollup["roi"].idxmax()
+        costly_platform = platform_rollup["cac"].idxmax()
+        best_audience = audience_rollup["revenue"].idxmax()
+        best_roi = platform_rollup.loc[best_platform, "roi"]
+        leak_cac = platform_rollup.loc[costly_platform, "cac"]
+        recommendations = [
+            f"**Best ROI channel:** {best_platform} leads with an average ROI of {best_roi:.1f}%.",
+            f"**Highest CAC leak:** {costly_platform} averages {money(leak_cac, currency_symbol, exchange_rate)} per conversion; review targeting and bids.",
+            f"**Top audience segment:** {best_audience} contributes the most revenue in the selected view.",
+            f"**Budget action:** Test shifting 5–10% of spend from {costly_platform} toward {best_platform}, then validate incrementality.",
+        ]
+        for item in recommendations:
+            st.markdown(f"- {item}")
+
+with tabs[1]:
+    st.header("Deep-Dive Funnel & Channel Analytics")
+    funnel_values = [
+        filtered["Impressions"].sum(),
+        filtered["Engagement_Count"].sum(),
+        filtered["Clicks"].sum(),
+        filtered["Conversions"].sum(),
+    ]
+    funnel_labels = ["Impressions", "Engagements", "Clicks", "Conversions"]
+    funnel = go.Figure(
+        go.Funnel(
+            y=funnel_labels,
+            x=funnel_values,
+            textinfo="value+percent initial",
+            marker={"color": [NAVY, "#2563EB", "#38BDF8", "#F97316"]},
+        )
+    )
+    funnel.update_layout(title="Campaign conversion funnel", template="plotly_white")
+    st.plotly_chart(funnel, width="stretch")
+    st.caption(
+        "Stage drop-off: "
+        + " | ".join(
+            f"{funnel_labels[index]} → {funnel_labels[index + 1]}: "
+            f"{(1 - funnel_values[index + 1] / funnel_values[index]) * 100:.1f}%"
+            if funnel_values[index]
+            else f"{funnel_labels[index]} → {funnel_labels[index + 1]}: N/A"
+            for index in range(len(funnel_values) - 1)
+        )
+    )
+
+    col_a, col_b = st.columns(2)
+    with col_a:
+        st.subheader("Spend vs. ROI campaign quadrants")
+        scatter = px.scatter(
+            display_filtered,
+            x="Ad_Spend",
+            y="ROI (%)",
+            size="Conversions",
+            color="Platform",
+            hover_name="Campaign_ID",
+            hover_data=["Campaign_Type", "Target_Audience", "CPA/CAC"],
+            size_max=24,
+        )
+        scatter.add_vline(
+            x=display_filtered["Ad_Spend"].median(),
+            line_dash="dash",
+            line_color="#64748B",
+        )
+        scatter.add_hline(y=filtered["ROI (%)"].median(), line_dash="dash", line_color="#64748B")
+        scatter.add_annotation(x=0.99, y=0.99, xref="paper", yref="paper", text="Scale", showarrow=False)
+        scatter.add_annotation(x=0.01, y=0.01, xref="paper", yref="paper", text="Optimize / Cut", showarrow=False)
+        scatter.update_layout(
+            template="plotly_white",
+            xaxis_title=f"Ad spend ({currency_label})",
+            xaxis={"tickprefix": currency_symbol},
+        )
+        st.plotly_chart(scatter, width="stretch")
+    with col_b:
+        st.subheader("CPA volatility by campaign type")
+        chart = px.box(
+            display_filtered.dropna(subset=["CPA/CAC"]),
+            x="Campaign_Type",
+            y="CPA/CAC",
+            color="Campaign_Type",
+            points="outliers",
+        )
+        chart.update_layout(
+            template="plotly_white",
+            showlegend=False,
+            xaxis_title="",
+            yaxis_title=f"CPA / CAC ({currency_label})",
+            yaxis={"tickprefix": currency_symbol},
+        )
+        st.plotly_chart(chart, width="stretch")
+
+    st.subheader("ROI by platform and audience")
+    heatmap = filtered.pivot_table(
+        index="Platform", columns="Target_Audience", values="ROI (%)", aggfunc="mean"
+    )
+    chart = px.imshow(
+        heatmap,
+        color_continuous_scale="RdYlGn",
+        aspect="auto",
+        labels={"color": "Mean ROI (%)"},
+        text_auto=".1f",
+    )
+    chart.update_layout(template="plotly_white")
+    st.plotly_chart(chart, width="stretch")
+
+with tabs[2]:
+    st.header("Data Mining & Segmentation Studio")
+    n_clusters = st.slider("K-Means cluster count (k)", 2, 6, 4)
+    clustered, profiles, silhouette = cluster_campaigns(filtered, n_clusters=n_clusters)
+    score_text = f"{silhouette:.3f}" if silhouette is not None else "Not available"
+    st.metric("Silhouette score", score_text)
+    st.caption("A higher silhouette score indicates tighter, better-separated groups; use as a diagnostic, not a business KPI.")
+
+    if not clustered.empty and clustered["Cluster_ID"].nunique() > 1:
+        projection_features = [
+            column
+            for column in [
+                "Ad_Spend",
+                "Revenue",
+                "Conversions",
+                "CTR (%)",
+                "CPA/CAC",
+                "ROAS",
+                "ROI (%)",
+            ]
+            if column in clustered
+        ]
+        projection = clustered[projection_features].replace([np.inf, -np.inf], np.nan)
+        projection = projection.fillna(projection.median()).fillna(0)
+        coordinates = PCA(n_components=2).fit_transform(
+            (projection - projection.mean()) / projection.std(ddof=0).replace(0, 1)
+        )
+        clustered["PCA 1"], clustered["PCA 2"] = coordinates[:, 0], coordinates[:, 1]
+        col_a, col_b = st.columns([1.2, 1])
+        with col_a:
+            st.subheader("Campaign cluster projection (PCA)")
+            display_clustered = convert_money_columns(clustered, exchange_rate)
+            chart = px.scatter(
+                display_clustered,
+                x="PCA 1",
+                y="PCA 2",
+                color="Cluster_Label",
+                hover_name="Campaign_ID",
+                hover_data=["Platform", "Ad_Spend", "ROI (%)"],
+                color_discrete_sequence=PALETTE,
+            )
+            chart.update_layout(
+                template="plotly_white",
+                hoverlabel={"namelength": -1},
+            )
+            st.plotly_chart(chart, width="stretch")
+        with col_b:
+            st.subheader("Cluster business profiles")
+            display_profiles = profiles.copy()
+            for column in ["Average_Spend", "Average_CAC", "Average_Revenue"]:
+                display_profiles[column] *= exchange_rate
+            display_profiles = display_profiles.rename(
+                columns={
+                    "Average_Spend": f"Avg Spend ({currency_label})",
+                    "Average_CTR": "Avg CTR (%)",
+                    "Average_CAC": f"Avg CAC ({currency_label})",
+                    "Average_ROI": "Avg ROI (%)",
+                    "Average_Revenue": f"Avg Revenue ({currency_label})",
+                    "Dominant_Platform": "Dominant Platform",
+                }
+            )
+            st.dataframe(display_profiles, width="stretch", hide_index=True)
+
+    st.subheader("Marketing KPI correlation matrix")
+    numeric = filtered.select_dtypes(include=np.number)
+    correlation_columns = [
+        column
+        for column in [
+            "Impressions",
+            "Clicks",
+            "Engagement_Count",
+            "Ad_Spend",
+            "Conversions",
+            "Revenue",
+            "CTR (%)",
+            "Conversion_Rate (%)",
+            "CPC",
+            "CPA/CAC",
+            "ROAS",
+            "ROI (%)",
+        ]
+        if column in numeric and numeric[column].nunique() > 1
+    ]
+    if len(correlation_columns) >= 2:
+        correlation = numeric[correlation_columns].corr(method="pearson")
+        chart = px.imshow(
+            correlation,
+            color_continuous_scale="RdBu",
+            zmin=-1,
+            zmax=1,
+            text_auto=".2f",
+            aspect="auto",
+        )
+        chart.update_layout(template="plotly_white")
+        st.plotly_chart(chart, width="stretch")
+    else:
+        st.info("At least two varying numeric KPIs are needed for a correlation matrix.")
+
+    st.subheader("Statistical anomaly review")
+    _, anomalies = detect_anomalies(clustered, z_threshold=z_threshold)
+    if anomalies.empty:
+        st.success("No high-CPA budget leaks or unusually high-ROAS campaigns were flagged.")
+    else:
+        display_anomalies = convert_money_columns(anomalies, exchange_rate)
+        anomaly_table = display_anomalies[
+            [
+                "Campaign_ID",
+                "Date",
+                "Platform",
+                "Campaign_Type",
+                "Ad_Spend",
+                "Conversions",
+                "CPA/CAC",
+                "ROAS",
+                "ROI (%)",
+                "Anomaly_Type",
+            ]
+        ].sort_values("ROI (%)", ascending=False)
+        st.dataframe(
+            label_currency_columns(anomaly_table, currency_label),
+            width="stretch",
+            hide_index=True,
+        )
+
+    st.subheader("Customer voice: value drivers and pain points")
+    positive_terms, negative_terms = mine_sentiment_keywords(filtered)
+    col_a, col_b = st.columns(2)
+    with col_a:
+        st.markdown("**Positive value drivers**")
+        if positive_terms.empty:
+            st.info("No positive comments available.")
+        else:
+            chart = px.bar(positive_terms, x="Score", y="Keyword", orientation="h", color_discrete_sequence=["#16A34A"])
+            chart.update_layout(template="plotly_white", yaxis_title="", xaxis_title="Mean TF-IDF")
+            st.plotly_chart(chart, width="stretch")
+    with col_b:
+        st.markdown("**Negative pain points**")
+        if negative_terms.empty:
+            st.info("No negative comments available.")
+        else:
+            chart = px.bar(negative_terms, x="Score", y="Keyword", orientation="h", color_discrete_sequence=["#DC2626"])
+            chart.update_layout(template="plotly_white", yaxis_title="", xaxis_title="Mean TF-IDF")
+            st.plotly_chart(chart, width="stretch")
+
+with tabs[3]:
+    st.header("AI Prediction & What-If Simulator")
+    with st.expander("Model validation and feature audit", expanded=True):
+        if conversion_model is None:
+            st.info("Conversion model validation is unavailable for this data.")
+        else:
+            metric_a, metric_b = st.columns(2)
+            metric_a.metric("Holdout accuracy", f"{conversion_model.metrics['accuracy']:.1%}")
+            auc = conversion_model.metrics["roc_auc"]
+            metric_b.metric("Holdout ROC-AUC", f"{auc:.3f}" if np.isfinite(auc) else "N/A")
+            st.caption(
+                "Random 75/25 stratified holdout where feasible. High conversion is defined as "
+                "conversion rate at or above the source-data median."
+            )
+            feature_chart = px.bar(
+                conversion_model.feature_importance.head(15).sort_values("Importance"),
+                x="Importance",
+                y="Feature",
+                orientation="h",
+                title="Random Forest feature importance (top 15)",
+                color_discrete_sequence=[NAVY],
+            )
+            feature_chart.update_layout(template="plotly_white", yaxis_title="")
+            st.plotly_chart(feature_chart, width="stretch")
+
+    left, middle, right = st.columns(3)
+    with left:
+        st.subheader("Live NLP sentiment analyzer")
+        presets = st.columns(3)
+        samples = [
+            "Love the easy setup and helpful support",
+            "The product arrived and works as described",
+            "Confusing setup and slow support",
+        ]
+        for index, (column, sample) in enumerate(zip(presets, samples)):
+            if column.button(["Positive sample", "Neutral sample", "Negative sample"][index], key=f"sentiment_preset_{index}"):
+                st.session_state["sentiment_text"] = sample
+        text = st.text_area(
+            "Enter a customer comment",
+            key="sentiment_text",
+            value=st.session_state.get("sentiment_text", ""),
+            height=110,
+        )
+        if st.button("Analyze sentiment", type="primary"):
+            if sentiment_model is None:
+                st.error("The sentiment model could not be trained from the selected data.")
+            elif not text.strip():
+                st.warning("Enter a comment or choose a sample preset.")
+            else:
+                prediction, confidence, keywords = predict_sentiment(sentiment_model, text)
+                st.metric("Predicted sentiment", prediction, f"{confidence:.1%} confidence")
+                st.caption(
+                    "Influential matched words: "
+                    + (", ".join(keywords) if keywords else "No known training terms matched.")
+                )
+
+    with middle:
+        st.subheader("Campaign conversion predictor")
+        selected_platform = st.selectbox("Platform", dimension_options["Platform"], key="predict_platform")
+        selected_campaign = st.selectbox("Campaign type", dimension_options["Campaign type"], key="predict_campaign")
+        selected_audience = st.selectbox("Target audience", dimension_options["Target audience"], key="predict_audience")
+        selected_region = st.selectbox("Region", dimension_options["Region"], key="predict_region")
+        impressions_input = st.slider("Impressions", 1_000, 250_000, 50_000, step=1_000, key="predict_impressions")
+        max_clicks = min(25_000, impressions_input)
+        clicks_input = st.slider(
+            "Clicks",
+            10,
+            max_clicks,
+            min(1_500, max_clicks),
+            step=100,
+            key="predict_clicks",
+        )
+        spend_input = st.slider(
+            f"Ad spend ({currency_label})",
+            max(1, int(round(25 * exchange_rate))),
+            max(100, int(round(10_000 * exchange_rate))),
+            int(round(800 * exchange_rate)),
+            step=max(1, int(round(25 * exchange_rate))),
+            key="predict_spend",
+        )
+        predictor_record = pd.DataFrame(
+            [
+                {
+                    "Platform": selected_platform,
+                    "Campaign_Type": selected_campaign,
+                    "Target_Audience": selected_audience,
+                    "Region": selected_region,
+                    "Impressions": impressions_input,
+                    "Clicks": clicks_input,
+                    "Ad_Spend": spend_input / exchange_rate,
+                }
+            ]
+        )
+        if conversion_model is not None:
+            prediction = predict_conversion(conversion_model, predictor_record).iloc[0]
+            st.metric(
+                "Predicted conversion class",
+                prediction["Predicted_Conversion"],
+                f"{prediction['High_Conversion_Probability']:.1%} high-conversion probability",
+            )
+
+    with right:
+        st.subheader("Budget reallocation simulator")
+        total_budget = float(filtered["Ad_Spend"].sum())
+        st.caption(
+            f"Total budget held fixed: "
+            f"{money(total_budget, currency_symbol, exchange_rate)}"
+        )
+        allocations = {}
+        for platform in ["Instagram", "LinkedIn", "YouTube", "X"]:
+            current_share = (
+                float(filtered.loc[filtered["Platform"] == platform, "Ad_Spend"].sum() / total_budget)
+                if total_budget
+                else 0.25
+            )
+            allocations[platform] = st.slider(
+                f"{platform} budget share (%)",
+                0,
+                100,
+                int(round(current_share * 100)),
+                key=f"budget_{platform}",
+            )
+        allocation_total = sum(allocations.values())
+        if allocation_total == 0:
+            normalized = {platform: 0.25 for platform in allocations}
+            st.warning("All allocations are zero; an even 25% split is used for projection.")
+        else:
+            normalized = {
+                platform: value / allocation_total
+                for platform, value in allocations.items()
+            }
+        st.caption(
+            "Entered mix is normalized to 100%: "
+            + ", ".join(f"{key} {value:.0%}" for key, value in normalized.items())
+        )
+        # Aggregate ratios are calculated from sums, not means of row-level rates.
+        platform_rates = filtered.groupby("Platform").agg(
+            spend=("Ad_Spend", "sum"),
+            revenue=("Revenue", "sum"),
+            conversions=("Conversions", "sum"),
+        )
+        platform_rates["revenue_per_spend"] = np.divide(
+            platform_rates["revenue"], platform_rates["spend"],
+            out=np.zeros(len(platform_rates)), where=platform_rates["spend"].to_numpy() > 0,
+        )
+        platform_rates["conversions_per_spend"] = np.divide(
+            platform_rates["conversions"], platform_rates["spend"],
+            out=np.zeros(len(platform_rates)), where=platform_rates["spend"].to_numpy() > 0,
+        )
+        projected_roas = sum(
+            normalized[p] * platform_rates.loc[p, "revenue_per_spend"]
+            if p in platform_rates.index
+            else 0
+            for p in normalized
+        )
+        projected_conversion_yield = sum(
+            normalized[p] * platform_rates.loc[p, "conversions_per_spend"]
+            if p in platform_rates.index
+            else 0
+            for p in normalized
+        )
+        projected_revenue = total_budget * projected_roas
+        projected_conversions = total_budget * projected_conversion_yield
+        projected_roi = (projected_revenue - total_budget) / total_budget * 100 if total_budget else 0
+        st.metric(
+            "Projected revenue",
+            money(projected_revenue, currency_symbol, exchange_rate),
+        )
+        st.metric("Projected conversions", f"{projected_conversions:,.0f}")
+        st.metric("Projected ROI", f"{projected_roi:.1f}%")
+        st.caption("Projection holds total budget constant and assumes each platform retains its historical average efficiency.")
+
+with tabs[4]:
+    st.header("Full Data Explorer & Audit Log")
+    st.caption(
+        "Showing filtered source rows with engineered KPIs, full-source cluster labels, "
+        "model predictions, and anomaly flags."
+    )
+    search = st.text_input("Search visible campaign values", placeholder="Campaign ID, platform, comment…")
+    explorer = label_currency_columns(display_export, currency_label)
+    if search.strip():
+        search_mask = explorer.astype(str).apply(
+            lambda column: column.str.contains(search, case=False, na=False)
+        ).any(axis=1)
+        explorer = explorer.loc[search_mask]
+    st.dataframe(explorer, width="stretch", hide_index=True)
+    st.subheader("Descriptive statistics")
+    descriptive = display_export.describe(include="all").T
+    for column in descriptive.select_dtypes(include=["object"]).columns:
+        descriptive[column] = descriptive[column].map(
+            lambda value: str(value) if pd.notna(value) else ""
+        )
+    st.dataframe(descriptive, width="stretch")
+
+with tabs[5]:
+    st.header("🤖 AI Analyst Co-Pilot")
+    st.caption(
+        "Ask executive questions about the campaigns currently visible under your sidebar filters."
+    )
+    if gemini_api_key.strip():
+        st.info(
+            "Gemini mode is enabled. Only aggregate KPIs, breakdowns, anomaly summaries, "
+            "cluster averages, and your prompt/recent chat turns are sent to Google."
+        )
+    else:
+        st.info(
+            "Demo Mode: prompts are answered locally from the filtered data. "
+            "Enter a Gemini API key in the sidebar for conversational LLM reasoning."
+        )
+
+    quick_prompts = [
+        "Summarize top ROI drivers",
+        "Identify budget leaks & high CAC channels",
+        "Compare audience performance",
+        "Generate an executive board summary",
+    ]
+    quick_columns = st.columns(4)
+    for index, (column, quick_prompt) in enumerate(zip(quick_columns, quick_prompts)):
+        if column.button(quick_prompt, key=f"copilot_quick_{index}"):
+            st.session_state["_copilot_pending_prompt"] = quick_prompt
+
+    chat_history = st.session_state.setdefault("copilot_messages", [])
+    for message in chat_history:
+        with st.chat_message(message["role"]):
+            st.markdown(message["content"])
+
+    typed_prompt = st.chat_input(
+        "Ask about ROI drivers, CAC, anomalies, audiences, or campaign segments…"
+    )
+    prompt = typed_prompt or st.session_state.pop("_copilot_pending_prompt", None)
+    if prompt:
+        st.session_state.pop("_copilot_pending_prompt", None)
+        prior_history = list(chat_history)
+        summary = build_copilot_summary(
+            filtered,
+            z_threshold,
+            currency_label,
+            currency_symbol,
+            exchange_rate,
+        )
+        chat_history.append({"role": "user", "content": prompt})
+        with st.chat_message("user"):
+            st.markdown(prompt)
+        if gemini_api_key.strip():
+            from google.genai.errors import APIError
+
+            try:
+                answer = ask_gemini(
+                    gemini_api_key.strip(),
+                    prompt,
+                    summary,
+                    prior_history,
+                )
+            except (APIError, ValueError) as error:
+                answer = (
+                    f"Gemini could not complete this request: {error}. "
+                    "Check the API key, quota, and network access, then try again."
+                )
+                chat_history.append({"role": "assistant", "content": answer})
+                with st.chat_message("assistant"):
+                    st.error(answer)
+            else:
+                chat_history.append({"role": "assistant", "content": answer})
+                with st.chat_message("assistant"):
+                    st.markdown(answer)
+        else:
+            answer = local_copilot_response(prompt, summary)
+            chat_history.append({"role": "assistant", "content": answer})
+            with st.chat_message("assistant"):
+                st.markdown(answer)
