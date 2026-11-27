@@ -45,13 +45,16 @@ is not a representation of any real company, customer, or campaign.
   sentiment-tagged comments, and a small set of extreme observations.
 - `model.py` validates the source schema, engineers business KPIs, trains the
   campaign-conversion and sentiment models, and exposes prediction functions.
-- `database.py` stores uploaded CSV studies and workspace preferences in a
-  local SQLite database (`workbench.sqlite3`).
+- `database.py` stores PBKDF2-HMAC account credentials, per-user uploaded
+  studies, and workspace preferences in a local SQLite database
+  (`workbench.sqlite3`).
 - `data_mining.py` contains scaled K-Means segmentation, CPA/ROAS outlier
   detection, and TF-IDF keyword extraction.
 - `app.py` provides the interactive six-tab Streamlit analyst experience,
-  flexible CSV mapping, currency display, saved study history, and AI co-pilot.
-- `.streamlit/config.toml` applies the monochrome executive theme.
+  flexible multi-format ingestion, currency display, saved study history, and
+  AI co-pilot.
+- `.streamlit/config.toml` applies the executive navy and slate theme; Plotly
+  charts use a distinct multi-color palette.
 
 ## Source data dictionary
 
@@ -74,7 +77,10 @@ The supplied CSV contains 14 source columns:
 | `Customer_Comment` | Synthetic customer feedback text |
 | `Actual_Sentiment` | Synthetic Positive, Neutral, or Negative training label |
 
-Custom CSV uploads may use common aliases such as `spend`, `cost`, or `budget`
+CSV, Excel, Word, PowerPoint, and plain-text uploads are supported. Embedded
+document tables are read as tabular input; documents without tables are
+analyzed as customer-comment text. Custom tabular uploads may use aliases such
+as `spend`, `cost`, or `budget`
 for `Ad_Spend`; `views` or `reach` for `Impressions`; `sales`, `purchases`, or
 `leads` for `Conversions`; `channel`, `source`, or `network` for `Platform`;
 and `comment`, `review`, `text`, or `feedback` for `Customer_Comment`. The
@@ -86,11 +92,19 @@ absent, conversions estimated as clicks × 5%, and revenue estimated as
 conversions × 100. Text mining and sentiment input are hidden if no usable
 comment column is present.
 
-Uploads are automatically saved to the local SQLite study history under the
-provided study name. The selected dataset, currency, and mapping preferences
-are persisted locally and mirrored into the URL query parameters. This
-database is local to the app's filesystem; deployments with ephemeral storage
-need a persistent volume to retain studies between restarts.
+Create an account or continue in the shared Guest Demo workspace. Passwords
+are stored as salted PBKDF2-HMAC-SHA256 hashes; study history and workspace
+preferences are scoped to the account. Uploaded files are saved in the local
+SQLite study history under the provided study name. The selected dataset,
+currency, and mapping preferences are persisted locally; currency and dataset
+selection are also reflected in URL query parameters. Query parameters do not
+grant access to another account's saved studies.
+
+The SQLite database is local to the app's filesystem; deployments with
+ephemeral storage need a persistent volume to retain accounts and studies
+between restarts. This built-in login is suitable for a portfolio/demo
+workbench, not a substitute for a production identity provider, HTTPS, account
+recovery, or operational database backups.
 
 The currency selector converts display values using fixed illustrative
 exchange rates relative to USD. It is not a live foreign-exchange service;

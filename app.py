@@ -40,7 +40,7 @@ st.set_page_config(
 )
 
 NAVY = "#1E3A8A"
-PALETTE = ["#1E3A8A", "#334155", "#64748B", "#94A3B8", "#CBD5E1", "#475569"]
+PALETTE = ["#2563EB", "#0D9488", "#F59E0B", "#7C3AED", "#EC4899", "#10B981"]
 px.defaults.template = "plotly_white"
 px.defaults.color_discrete_sequence = PALETTE
 DATA_PATH = Path(__file__).with_name("social_media_marketing_data.csv")
@@ -61,19 +61,97 @@ except Exception as error:
     st.error(f"Could not initialize the local workspace database: {error}")
     st.stop()
 
+if "auth_user" not in st.session_state:
+    st.title("Marketing Intelligence Workbench")
+    st.caption("Sign in to load your private saved studies and workspace preferences.")
+    login_col, center_col, signup_col = st.columns([1, 1.4, 1])
+    with center_col:
+        login_tab, signup_tab = st.tabs(["Login", "Create Account"])
+        with login_tab:
+            with st.form("login_form", clear_on_submit=False):
+                login_email = st.text_input("Email", key="login_email")
+                login_password = st.text_input(
+                    "Password", type="password", key="login_password"
+                )
+                login_submit = st.form_submit_button(
+                    "Login", type="primary", width="stretch"
+                )
+            if login_submit:
+                try:
+                    user = database.authenticate(login_email, login_password)
+                except Exception as error:
+                    st.error(f"Could not sign in: {error}")
+                else:
+                    if user is None:
+                        st.error("Email or password is incorrect.")
+                    else:
+                        st.session_state.pop("login_email", None)
+                        st.session_state.pop("login_password", None)
+                        st.session_state["auth_user"] = user
+                        st.rerun()
+        with signup_tab:
+            with st.form("signup_form", clear_on_submit=False):
+                signup_email = st.text_input("Email", key="signup_email")
+                signup_password = st.text_input(
+                    "Password (at least 8 characters)",
+                    type="password",
+                    key="signup_password",
+                )
+                confirm_password = st.text_input(
+                    "Confirm password",
+                    type="password",
+                    key="signup_password_confirm",
+                )
+                signup_submit = st.form_submit_button(
+                    "Create Account", type="primary", width="stretch"
+                )
+            if signup_submit:
+                if signup_password != confirm_password:
+                    st.error("Passwords do not match.")
+                else:
+                    try:
+                        user = database.create_account(signup_email, signup_password)
+                    except (ValueError, RuntimeError) as error:
+                        st.error(str(error))
+                    except Exception as error:
+                        st.error(f"Could not create the account: {error}")
+                    else:
+                        st.session_state.pop("signup_password", None)
+                        st.session_state.pop("signup_password_confirm", None)
+                        st.session_state["auth_user"] = user
+                        st.rerun()
+        if st.button(
+            "Continue as Guest (Demo)",
+            key="continue_as_guest",
+            width="stretch",
+        ):
+            try:
+                st.session_state["auth_user"] = database.get_guest_user()
+            except Exception as error:
+                st.error(f"Could not start the demo workspace: {error}")
+            else:
+                st.rerun()
+    st.stop()
+
+auth_user = st.session_state.get("auth_user")
+if not isinstance(auth_user, dict) or not isinstance(auth_user.get("id"), int):
+    st.session_state.pop("auth_user", None)
+    st.rerun()
+user_id = auth_user["id"]
+
 try:
-    saved_currency = database.get_preference("currency", "USD ($)") or "USD ($)"
-    saved_dataset = database.get_preference("active_dataset", "generated") or "generated"
+    saved_currency = (
+        database.get_preference("currency", "USD ($)", user_id=user_id)
+        or "USD ($)"
+    )
+    saved_dataset = (
+        database.get_preference("active_dataset", "generated", user_id=user_id)
+        or "generated"
+    )
 except Exception as error:
     st.error(f"Could not restore workspace preferences: {error}")
     st.stop()
 
-query_currency = st.query_params.get("currency")
-query_dataset = st.query_params.get("dataset")
-if query_currency in CURRENCIES:
-    saved_currency = query_currency
-if query_dataset:
-    saved_dataset = query_dataset
 if saved_currency not in CURRENCIES:
     saved_currency = "USD ($)"
 
@@ -106,9 +184,9 @@ st.markdown(
     [data-testid="stMarkdownContainer"] h1,
     [data-testid="stMarkdownContainer"] h2,
     [data-testid="stMarkdownContainer"] h3 { color: var(--ink); letter-spacing: -.025em; }
-    [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] *,
-    .stCaption,
-    [data-testid="stMarkdownContainer"] p { color: #334155; font-size: 14px; }
+    [data-testid="stCaptionContainer"], .stCaption {
+      color: #334155; font-size: 1rem;
+    }
     [data-testid="stMetric"] {
       border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px;
       background: #FFFFFF; min-height: 100%;
@@ -117,19 +195,15 @@ st.markdown(
       color: #0F172A !important; font-size: 14px !important;
       white-space: normal; min-height: 2.4em;
     }
-    [data-testid="stMetricValue"] { color: var(--ink); overflow-wrap: anywhere; }
+    [data-testid="stMetricValue"] {
+      color: var(--ink); font-size: 1.8rem; font-weight: 700;
+      overflow-wrap: anywhere;
+    }
     [data-testid="stMetricDelta"] { color: var(--muted) !important; }
     [data-testid="stAlert"] {
       background: var(--surface); border: 1px solid var(--line); color: var(--ink);
     }
-    [data-testid="stAlert"] svg { filter: grayscale(1); }
-    .stButton > button, .stDownloadButton > button {
-      background: #1E3A8A; color: #FFFFFF; border: 1px solid #1E3A8A;
-      border-radius: 8px; min-height: 40px;
-    }
-    .stButton > button:hover, .stDownloadButton > button:hover {
-      background: #334155; border-color: #334155; color: #FFFFFF;
-    }
+    [data-baseweb="tab"] { font-size: 1rem; font-weight: 600; }
     [data-testid="stTabPanel"] {
       border: 1px solid var(--line); border-radius: 12px; padding: 20px;
       margin-top: 12px; background: #FFFFFF;
@@ -144,6 +218,8 @@ st.markdown(
       border: 1px solid var(--line); border-radius: 9px; overflow: hidden;
     }
     [data-testid="stExpander"] { border-color: var(--line); border-radius: 9px; }
+    h1 { overflow-wrap: anywhere; }
+    html, body, [data-testid="stAppViewContainer"] { overflow-x: visible; }
     @media (max-width: 760px) {
       [data-testid="stTabPanel"] { padding: 12px 8px; }
       [data-testid="stHorizontalBlock"] { flex-wrap: wrap; gap: 10px; }
@@ -638,9 +714,9 @@ def render_text_mining(frame: pd.DataFrame, has_sentiment_labels: bool) -> None:
         positive_terms = extract_keywords(frame["Customer_Comment"], top_n=12)
         negative_terms = pd.DataFrame(columns=["Keyword", "Score"])
     col_a, col_b = st.columns(2)
-    for column, title, terms, color in [
-        (col_a, "Positive value drivers", positive_terms, "#3F3F46"),
-        (col_b, "Negative pain points", negative_terms, "#71717A"),
+    for column, title, terms in [
+        (col_a, "Positive value drivers", positive_terms),
+        (col_b, "Negative pain points", negative_terms),
     ]:
         with column:
             display_title = (
@@ -661,17 +737,19 @@ def render_text_mining(frame: pd.DataFrame, has_sentiment_labels: bool) -> None:
                 x="Score",
                 y="Keyword",
                 orientation="h",
-                color_discrete_sequence=[color],
+                color="Keyword",
+                color_discrete_sequence=PALETTE,
             )
             chart.update_layout(
                 template="plotly_white",
                 yaxis_title="",
                 xaxis_title="Mean TF-IDF",
+                showlegend=False,
             )
             st.plotly_chart(chart, width="stretch")
 
 
-def render_sentiment_analyzer(sentiment_model) -> None:
+def render_sentiment_analyzer(sentiment_model, user_id: int) -> None:
     st.subheader("Live NLP sentiment analyzer")
     presets = st.columns(3)
     samples = [
@@ -682,16 +760,16 @@ def render_sentiment_analyzer(sentiment_model) -> None:
     for index, (column, sample) in enumerate(zip(presets, samples)):
         if column.button(
             ["Positive sample", "Neutral sample", "Negative sample"][index],
-            key=f"sentiment_preset_{index}",
+            key=f"sentiment_preset_{user_id}_{index}",
         ):
-            st.session_state["sentiment_text"] = sample
+            st.session_state[f"sentiment_text_{user_id}"] = sample
     text = st.text_area(
         "Enter a customer comment",
-        key="sentiment_text",
-        value=st.session_state.get("sentiment_text", ""),
+        key=f"sentiment_text_{user_id}",
+        value=st.session_state.get(f"sentiment_text_{user_id}", ""),
         height=110,
     )
-    if st.button("Analyze sentiment", type="primary"):
+    if st.button("Analyze sentiment", type="primary", key=f"analyze_sentiment_{user_id}"):
         if not text.strip():
             st.warning("Enter a comment or choose a sample preset.")
         else:
@@ -710,11 +788,39 @@ def render_sentiment_analyzer(sentiment_model) -> None:
             )
 
 
-def activate_saved_study() -> None:
-    if st.session_state.get("saved_study_history") is not None:
-        st.session_state["data_source_mode"] = "Saved study"
-    elif st.session_state.get("data_source_mode") == "Saved study":
-        st.session_state["data_source_mode"] = "Generated sample data"
+def activate_saved_study(user_id: int) -> None:
+    history_key = f"saved_study_history_{user_id}"
+    source_key = f"data_source_mode_{user_id}"
+    if st.session_state.get(history_key) is not None:
+        st.session_state[source_key] = "Saved study"
+    elif st.session_state.get(source_key) == "Saved study":
+        st.session_state[source_key] = "Generated sample data"
+
+
+def logout(user_id: int) -> None:
+    st.session_state.pop("auth_user", None)
+    for key in [
+        "login_email",
+        "login_password",
+        "signup_email",
+        "signup_password",
+        "signup_password_confirm",
+    ]:
+        st.session_state.pop(key, None)
+    for key in [
+        f"display_currency_{user_id}",
+        f"saved_study_history_{user_id}",
+        f"data_source_mode_{user_id}",
+        f"copilot_messages_{user_id}",
+        f"sentiment_text_{user_id}",
+        f"last_saved_upload_signature_{user_id}",
+    ]:
+        st.session_state.pop(key, None)
+    for key in list(st.session_state):
+        if key.endswith(f"_{user_id}"):
+            st.session_state.pop(key, None)
+    st.query_params.clear()
+    st.rerun()
 
 
 def lexical_sentiment(text: str) -> tuple[str, float, list[str]]:
@@ -738,12 +844,7 @@ def lexical_sentiment(text: str) -> tuple[str, float, list[str]]:
     return "Neutral", 0.5, (positive + negative)[:5]
 
 
-st.markdown(
-    '<h1 style="font-size:2rem;font-weight:750;letter-spacing:.025em;'
-    'color:#0F172A;margin-bottom:.3rem;">'
-    "ENTERPRISE DIGITAL MARKETING INTELLIGENCE WORKBENCH</h1>",
-    unsafe_allow_html=True,
-)
+st.title("ENTERPRISE DIGITAL MARKETING INTELLIGENCE WORKBENCH")
 st.caption(
     "A decision-support portfolio combining campaign performance, data mining, "
     "predictive analytics, and customer voice."
@@ -756,9 +857,9 @@ with st.sidebar:
         "Display currency",
         list(CURRENCIES),
         index=list(CURRENCIES).index(saved_currency),
-        key="display_currency",
+        key=f"display_currency_{user_id}",
     )
-    saved_studies = database.list_studies()
+    saved_studies = database.list_studies(user_id=user_id)
     study_ids = [int(study["id"]) for study in saved_studies]
     query_study_id = (
         int(saved_dataset.split(":", 1)[1])
@@ -783,29 +884,32 @@ with st.sidebar:
                 if int(study["id"]) == study_id
             )
         ),
-        key="saved_study_history",
+        key=f"saved_study_history_{user_id}",
         on_change=activate_saved_study,
+        args=(user_id,),
     )
-    if "data_source_mode" not in st.session_state:
-        st.session_state["data_source_mode"] = (
+    data_source_key = f"data_source_mode_{user_id}"
+    if data_source_key not in st.session_state:
+        st.session_state[data_source_key] = (
             "Saved study" if query_study_id in study_ids else "Generated sample data"
         )
     exchange_rate, currency_symbol = CURRENCIES[currency_label]
     try:
-        database.set_preference("currency", currency_label)
+        database.set_preference("currency", currency_label, user_id=user_id)
         st.query_params["currency"] = currency_label
     except Exception as error:
         st.error(f"Could not persist currency preference: {error}")
     gemini_api_key = st.text_input(
         "Google Gemini API key (optional)",
         type="password",
+        key=f"gemini_api_key_{user_id}",
         help="Used only when you submit a co-pilot prompt. The filtered aggregate summary and prompt are sent to Gemini.",
     )
     source_options = ["Generated sample data", "Upload custom CSV", "Saved study"]
     data_source = st.radio(
         "Data source",
         source_options,
-        key="data_source_mode",
+        key=data_source_key,
         help="Uploaded files are saved in the local SQLite workspace for later reload.",
     )
     active_dataset = saved_dataset
@@ -815,6 +919,7 @@ with st.sidebar:
         uploaded_file = st.file_uploader(
             "Upload campaign or text document",
             type=["csv", "xlsx", "xls", "txt", "docx", "pptx"],
+            key=f"uploaded_file_{user_id}",
             help="Tabular files are mapped to campaign fields; documents and plain text become comment rows.",
         )
         if uploaded_file is not None:
@@ -823,15 +928,16 @@ with st.sidebar:
             study_name = st.text_input(
                 "Study name",
                 value=Path(uploaded_file.name).stem,
-                key=f"study_name_{upload_hash[:12]}",
+                key=f"study_name_{user_id}_{upload_hash[:12]}",
             )
             try:
                 active_study_id = database.save_study(
-                    study_name, uploaded_file.name, uploaded_bytes
+                    study_name, uploaded_file.name, uploaded_bytes, user_id=user_id
                 )
                 upload_signature = f"{upload_hash}:{study_name.strip()}"
-                if st.session_state.get("last_saved_upload_signature") != upload_signature:
-                    st.session_state["last_saved_upload_signature"] = upload_signature
+                signature_key = f"last_saved_upload_signature_{user_id}"
+                if st.session_state.get(signature_key) != upload_signature:
+                    st.session_state[signature_key] = upload_signature
                     refresh_history = True
                     st.success("Uploaded study saved to local history.")
             except Exception as error:
@@ -847,7 +953,9 @@ with st.sidebar:
     else:
         active_dataset = "generated"
     try:
-        database.set_preference("active_dataset", active_dataset)
+        database.set_preference(
+            "active_dataset", active_dataset, user_id=user_id
+        )
         st.query_params["dataset"] = active_dataset
     except Exception as error:
         st.error(f"Could not persist active dataset: {error}")
@@ -863,11 +971,13 @@ try:
         raw_data = read_uploaded_dataset(uploaded_bytes, uploaded_file.name)
         source_name = uploaded_file.name
     elif data_source == "Saved study":
-        saved_study = database.load_study(active_study_id)
+        saved_study = database.load_study(active_study_id, user_id=user_id)
         if saved_study is None:
             st.error("The selected saved study no longer exists.")
             st.stop()
-        raw_data = pd.read_csv(io.BytesIO(saved_study["csv_data"]))
+        raw_data = read_uploaded_dataset(
+            saved_study["csv_data"], saved_study["original_filename"]
+        )
         source_name = saved_study["original_filename"]
     else:
         if not DATA_PATH.exists():
@@ -883,7 +993,7 @@ except (
     ValueError,
     ImportError,
 ) as error:
-    st.error(f"Could not read the selected CSV: {error}")
+    st.error(f"Could not read the selected dataset: {error}")
     st.stop()
 
 suggested_mapping = suggest_column_mapping(raw_data)
@@ -891,7 +1001,7 @@ mapping_fingerprint = hashlib.sha256(
     (source_name + "|" + "|".join(map(str, raw_data.columns))).encode("utf-8")
 ).hexdigest()
 mapping_key = f"mapping:{mapping_fingerprint}"
-mapping_json = database.get_preference(mapping_key)
+mapping_json = database.get_preference(mapping_key, user_id=user_id)
 if mapping_json:
     try:
         stored_mapping = json.loads(mapping_json)
@@ -936,7 +1046,9 @@ if data_source != "Generated sample data" and nonstandard_headers:
                 None if selection == "(Generate default)" else selection
             )
         try:
-            database.set_preference(mapping_key, json.dumps(column_mapping))
+            database.set_preference(
+                mapping_key, json.dumps(column_mapping), user_id=user_id
+            )
         except Exception as error:
             st.error(f"Could not save the column mapping preference: {error}")
 
@@ -962,11 +1074,43 @@ with st.sidebar:
     default_start = max(
         min_date, (pd.Timestamp(max_date) - pd.Timedelta(days=179)).date()
     )
+    try:
+        default_filters = json.loads(
+            database.get_preference(
+                "default_filters", "{}", user_id=user_id
+            )
+            or "{}"
+        )
+    except (TypeError, json.JSONDecodeError):
+        default_filters = {}
+
+    date_key = f"date_range_{user_id}"
+    saved_date = default_filters.get("date_range")
+    if isinstance(saved_date, list) and len(saved_date) == 2:
+        try:
+            saved_start = pd.to_datetime(saved_date[0]).date()
+            saved_end = pd.to_datetime(saved_date[1]).date()
+            default_start = max(min_date, min(max_date, saved_start))
+            max_date_value = max(min_date, min(max_date, saved_end))
+            if default_start > max_date_value:
+                default_start = max_date_value
+        except (TypeError, ValueError):
+            max_date_value = max_date
+    else:
+        max_date_value = max_date
+    existing_date = st.session_state.get(date_key)
+    if isinstance(existing_date, (tuple, list)) and len(existing_date) == 2:
+        try:
+            if existing_date[0] < min_date or existing_date[1] > max_date:
+                st.session_state.pop(date_key, None)
+        except TypeError:
+            st.session_state.pop(date_key, None)
     date_range = st.date_input(
         "Date range",
-        value=(default_start, max_date),
+        value=(default_start, max_date_value),
         min_value=min_date,
         max_value=max_date,
+        key=date_key,
     )
     dimension_options = {
         "Platform": sorted(full_data["Platform"].dropna().astype(str).unique()),
@@ -974,21 +1118,51 @@ with st.sidebar:
         "Target audience": sorted(full_data["Target_Audience"].dropna().astype(str).unique()),
         "Region": sorted(full_data["Region"].dropna().astype(str).unique()),
     }
+    def filter_default(name: str, options: list[str]) -> list[str]:
+        saved = default_filters.get(name)
+        if not isinstance(saved, list):
+            return options
+        matching = [value for value in saved if value in options]
+        return matching or options
+
+    filter_keys = {
+        "platforms": f"platforms_{user_id}",
+        "campaign_types": f"campaign_types_{user_id}",
+        "audiences": f"audiences_{user_id}",
+        "regions": f"regions_{user_id}",
+    }
+    for saved_name, key, values in [
+        ("platforms", filter_keys["platforms"], dimension_options["Platform"]),
+        ("campaign_types", filter_keys["campaign_types"], dimension_options["Campaign type"]),
+        ("audiences", filter_keys["audiences"], dimension_options["Target audience"]),
+        ("regions", filter_keys["regions"], dimension_options["Region"]),
+    ]:
+        current = st.session_state.get(key)
+        if current is not None and not set(current).issubset(set(values)):
+            st.session_state.pop(key, None)
     selected_platforms = st.multiselect(
-        "Platform", dimension_options["Platform"], default=dimension_options["Platform"]
+        "Platform",
+        dimension_options["Platform"],
+        default=filter_default("platforms", dimension_options["Platform"]),
+        key=filter_keys["platforms"],
     )
     selected_types = st.multiselect(
         "Campaign type",
         dimension_options["Campaign type"],
-        default=dimension_options["Campaign type"],
+        default=filter_default("campaign_types", dimension_options["Campaign type"]),
+        key=filter_keys["campaign_types"],
     )
     selected_audiences = st.multiselect(
         "Target audience",
         dimension_options["Target audience"],
-        default=dimension_options["Target audience"],
+        default=filter_default("audiences", dimension_options["Target audience"]),
+        key=filter_keys["audiences"],
     )
     selected_regions = st.multiselect(
-        "Region", dimension_options["Region"], default=dimension_options["Region"]
+        "Region",
+        dimension_options["Region"],
+        default=filter_default("regions", dimension_options["Region"]),
+        key=filter_keys["regions"],
     )
     roi_max = max(
         1_000.0,
@@ -998,19 +1172,47 @@ with st.sidebar:
         "Minimum ROI (%)",
         min_value=-100.0,
         max_value=roi_max,
-        value=-100.0,
+        value=float(np.clip(default_filters.get("min_roi", -100.0), -100.0, roi_max)),
         step=5.0,
+        key=f"min_roi_{user_id}",
     )
     z_threshold = st.slider(
         "Outlier sensitivity (Z-score)",
         min_value=1.5,
         max_value=5.0,
-        value=2.5,
+        value=float(np.clip(default_filters.get("z_threshold", 2.5), 1.5, 5.0)),
         step=0.1,
+        key=f"z_threshold_{user_id}",
     )
     exclude_anomalies = st.toggle(
-        "Exclude statistical anomalies", value=False
+        "Exclude statistical anomalies",
+        value=bool(default_filters.get("exclude_anomalies", False)),
+        key=f"exclude_anomalies_{user_id}",
     )
+    try:
+        database.set_preference(
+            "default_filters",
+            json.dumps(
+                {
+                    "date_range": [
+                        str(date_range[0]),
+                        str(date_range[1]),
+                    ]
+                    if isinstance(date_range, (tuple, list)) and len(date_range) == 2
+                    else [str(date_range), str(date_range)],
+                    "platforms": selected_platforms,
+                    "campaign_types": selected_types,
+                    "audiences": selected_audiences,
+                    "regions": selected_regions,
+                    "min_roi": min_roi,
+                    "z_threshold": z_threshold,
+                    "exclude_anomalies": exclude_anomalies,
+                }
+            ),
+            user_id=user_id,
+        )
+    except Exception as error:
+        st.error(f"Could not persist filter preferences: {error}")
 
 if isinstance(date_range, tuple) and len(date_range) == 2:
     start_date, end_date = date_range
@@ -1075,6 +1277,13 @@ with st.sidebar:
     )
     st.caption(f"Amounts converted from USD at a fixed illustrative rate for {currency_label}.")
     st.caption(f"{len(filtered):,} campaigns in current view")
+    st.divider()
+    st.caption(
+        f"Signed in as {auth_user['email']}"
+        + (" · Guest demo" if auth_user["is_guest"] else "")
+    )
+    if st.button("Logout", key=f"logout_{user_id}", width="stretch"):
+        logout(user_id)
 
 tabs = st.tabs(
     [
@@ -1161,10 +1370,10 @@ with tabs[0]:
     for column in ["Ad_Spend", "Revenue", "Spend_MA", "Revenue_MA"]:
         weekly[column] *= exchange_rate
     trend = go.Figure()
-    trend.add_trace(go.Scatter(x=weekly["Date"], y=weekly["Ad_Spend"], name="Ad spend", mode="lines"))
-    trend.add_trace(go.Scatter(x=weekly["Date"], y=weekly["Revenue"], name="Revenue", mode="lines"))
-    trend.add_trace(go.Scatter(x=weekly["Date"], y=weekly["Spend_MA"], name="Spend 4-week MA", line={"dash": "dot"}))
-    trend.add_trace(go.Scatter(x=weekly["Date"], y=weekly["Revenue_MA"], name="Revenue 4-week MA", line={"dash": "dot"}))
+    trend.add_trace(go.Scatter(x=weekly["Date"], y=weekly["Ad_Spend"], name="Ad spend", mode="lines", line={"color": PALETTE[0]}))
+    trend.add_trace(go.Scatter(x=weekly["Date"], y=weekly["Revenue"], name="Revenue", mode="lines", line={"color": PALETTE[1]}))
+    trend.add_trace(go.Scatter(x=weekly["Date"], y=weekly["Spend_MA"], name="Spend 4-week MA", line={"dash": "dot", "color": PALETTE[2]}))
+    trend.add_trace(go.Scatter(x=weekly["Date"], y=weekly["Revenue_MA"], name="Revenue 4-week MA", line={"dash": "dot", "color": PALETTE[3]}))
     trend.add_trace(
         go.Scatter(
             x=weekly["Date"],
@@ -1172,7 +1381,7 @@ with tabs[0]:
             name="Conversions",
             yaxis="y2",
             mode="lines+markers",
-            line={"color": "#52525B"},
+            line={"color": PALETTE[4]},
         )
     )
     trend.update_layout(
@@ -1224,7 +1433,7 @@ with tabs[0]:
             path=["Platform", "Campaign_Type", "Target_Audience"],
             values="Ad_Spend",
             color="ROI (%)",
-            color_continuous_scale="Greys",
+            color_continuous_scale=PALETTE,
             hover_data={"Ad_Spend": ":,.2f", "ROI (%)": ":.1f"},
         )
         chart.update_traces(
@@ -1284,7 +1493,7 @@ with tabs[1]:
             y=funnel_labels,
             x=funnel_values,
             textinfo="value+percent initial",
-            marker={"color": ["#09090B", "#3F3F46", "#71717A", "#A1A1AA"]},
+            marker={"color": PALETTE[:4]},
         )
     )
     funnel.update_layout(title="Campaign conversion funnel", template="plotly_white")
@@ -1351,7 +1560,7 @@ with tabs[1]:
     )
     chart = px.imshow(
         heatmap,
-        color_continuous_scale="Greys",
+        color_continuous_scale=PALETTE,
         aspect="auto",
         labels={"color": "Mean ROI (%)"},
         text_auto=".1f",
@@ -1361,7 +1570,7 @@ with tabs[1]:
 
 with tabs[2]:
     st.header("Data Mining & Segmentation Studio")
-    n_clusters = st.slider("K-Means cluster count (k)", 2, 6, 4)
+    n_clusters = st.slider("K-Means cluster count (k)", 2, 6, 4, key=f"n_clusters_{user_id}")
     clustered, profiles, silhouette = cluster_campaigns(filtered, n_clusters=n_clusters)
     score_text = f"{silhouette:.3f}" if silhouette is not None else "Not available"
     st.metric("Silhouette score", score_text)
@@ -1446,7 +1655,11 @@ with tabs[2]:
         correlation = numeric[correlation_columns].corr(method="pearson")
         chart = px.imshow(
             correlation,
-            color_continuous_scale="Greys",
+            color_continuous_scale=[
+                [0, PALETTE[3]],
+                [0.5, "#FFFFFF"],
+                [1, PALETTE[1]],
+            ],
             zmin=-1,
             zmax=1,
             text_auto=".2f",
@@ -1508,25 +1721,28 @@ with tabs[3]:
                 y="Feature",
                 orientation="h",
                 title="Random Forest feature importance (top 15)",
-                color_discrete_sequence=[NAVY],
+                color="Feature",
+                color_discrete_sequence=PALETTE,
             )
-            feature_chart.update_layout(template="plotly_white", yaxis_title="")
+            feature_chart.update_layout(
+                template="plotly_white", yaxis_title="", showlegend=False
+            )
             st.plotly_chart(feature_chart, width="stretch")
 
     left, middle, right = st.columns(3)
     with left:
         if schema_flags["text_available"]:
-            render_sentiment_analyzer(sentiment_model)
+            render_sentiment_analyzer(sentiment_model, user_id)
         else:
             st.caption("Sentiment analysis is hidden because there is no customer-comment column.")
 
     with middle:
         st.subheader("Campaign conversion predictor")
-        selected_platform = st.selectbox("Platform", dimension_options["Platform"], key="predict_platform")
-        selected_campaign = st.selectbox("Campaign type", dimension_options["Campaign type"], key="predict_campaign")
-        selected_audience = st.selectbox("Target audience", dimension_options["Target audience"], key="predict_audience")
-        selected_region = st.selectbox("Region", dimension_options["Region"], key="predict_region")
-        impressions_input = st.slider("Impressions", 1_000, 250_000, 50_000, step=1_000, key="predict_impressions")
+        selected_platform = st.selectbox("Platform", dimension_options["Platform"], key=f"predict_platform_{user_id}")
+        selected_campaign = st.selectbox("Campaign type", dimension_options["Campaign type"], key=f"predict_campaign_{user_id}")
+        selected_audience = st.selectbox("Target audience", dimension_options["Target audience"], key=f"predict_audience_{user_id}")
+        selected_region = st.selectbox("Region", dimension_options["Region"], key=f"predict_region_{user_id}")
+        impressions_input = st.slider("Impressions", 1_000, 250_000, 50_000, step=1_000, key=f"predict_impressions_{user_id}")
         max_clicks = min(25_000, impressions_input)
         clicks_input = st.slider(
             "Clicks",
@@ -1534,7 +1750,7 @@ with tabs[3]:
             max_clicks,
             min(1_500, max_clicks),
             step=100,
-            key="predict_clicks",
+            key=f"predict_clicks_{user_id}",
         )
         spend_input = st.slider(
             f"Ad spend ({currency_label})",
@@ -1542,7 +1758,7 @@ with tabs[3]:
             max(100, int(round(10_000 * exchange_rate))),
             int(round(800 * exchange_rate)),
             step=max(1, int(round(25 * exchange_rate))),
-            key="predict_spend",
+            key=f"predict_spend_{user_id}",
         )
         predictor_record = pd.DataFrame(
             [
@@ -1584,7 +1800,7 @@ with tabs[3]:
                 0,
                 100,
                 int(round(current_share * 100)),
-                key=f"budget_{platform}",
+                key=f"budget_{user_id}_{platform}",
             )
         allocation_total = sum(allocations.values())
         if allocation_total == 0:
@@ -1642,7 +1858,11 @@ with tabs[4]:
         "Showing filtered source rows with engineered KPIs, full-source cluster labels, "
         "model predictions, and anomaly flags."
     )
-    search = st.text_input("Search visible campaign values", placeholder="Campaign ID, platform, comment…")
+    search = st.text_input(
+        "Search visible campaign values",
+        placeholder="Campaign ID, platform, comment…",
+        key=f"explorer_search_{user_id}",
+    )
     explorer = label_currency_columns(display_export, currency_label)
     if search.strip():
         search_mask = explorer.astype(str).apply(
@@ -1684,20 +1904,23 @@ with tabs[5]:
     ]
     quick_columns = st.columns(4)
     for index, (column, quick_prompt) in enumerate(zip(quick_columns, quick_prompts)):
-        if column.button(quick_prompt, key=f"copilot_quick_{index}"):
-            st.session_state["_copilot_pending_prompt"] = quick_prompt
+        if column.button(quick_prompt, key=f"copilot_quick_{user_id}_{index}"):
+            st.session_state[f"_copilot_pending_prompt_{user_id}"] = quick_prompt
 
-    chat_history = st.session_state.setdefault("copilot_messages", [])
+    copilot_history_key = f"copilot_messages_{user_id}"
+    pending_prompt_key = f"_copilot_pending_prompt_{user_id}"
+    chat_history = st.session_state.setdefault(copilot_history_key, [])
     for message in chat_history:
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
 
     typed_prompt = st.chat_input(
-        "Ask about ROI drivers, CAC, anomalies, audiences, or campaign segments…"
+        "Ask about ROI drivers, CAC, anomalies, audiences, or campaign segments…",
+        key=f"copilot_chat_{user_id}",
     )
-    prompt = typed_prompt or st.session_state.pop("_copilot_pending_prompt", None)
+    prompt = typed_prompt or st.session_state.pop(pending_prompt_key, None)
     if prompt:
-        st.session_state.pop("_copilot_pending_prompt", None)
+        st.session_state.pop(pending_prompt_key, None)
         prior_history = list(chat_history)
         summary = build_copilot_summary(
             filtered,
