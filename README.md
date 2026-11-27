@@ -29,6 +29,7 @@ is not a representation of any real company, customer, or campaign.
 ├── .streamlit/
 │   └── config.toml
 ├── app.py
+├── database.py
 ├── data_mining.py
 ├── generate_sample_data.py
 ├── model.py
@@ -44,11 +45,13 @@ is not a representation of any real company, customer, or campaign.
   sentiment-tagged comments, and a small set of extreme observations.
 - `model.py` validates the source schema, engineers business KPIs, trains the
   campaign-conversion and sentiment models, and exposes prediction functions.
+- `database.py` stores uploaded CSV studies and workspace preferences in a
+  local SQLite database (`workbench.sqlite3`).
 - `data_mining.py` contains scaled K-Means segmentation, CPA/ROAS outlier
   detection, and TF-IDF keyword extraction.
-- `app.py` provides the interactive five-tab Streamlit analyst experience.
-- `.streamlit/config.toml` applies the executive navy, light background, slate
-  text, and sans-serif theme.
+- `app.py` provides the interactive six-tab Streamlit analyst experience,
+  flexible CSV mapping, currency display, saved study history, and AI co-pilot.
+- `.streamlit/config.toml` applies the monochrome executive theme.
 
 ## Source data dictionary
 
@@ -71,10 +74,27 @@ The supplied CSV contains 14 source columns:
 | `Customer_Comment` | Synthetic customer feedback text |
 | `Actual_Sentiment` | Synthetic Positive, Neutral, or Negative training label |
 
-Custom CSV uploads must provide all 14 columns with the exact column names.
-Dates and numeric campaign metrics are parsed and invalid rows are removed
-before analysis. Categorical values are data-driven; unseen values in a custom
-file are accepted by the models' unknown-category handling.
+Custom CSV uploads may use common aliases such as `spend`, `cost`, or `budget`
+for `Ad_Spend`; `views` or `reach` for `Impressions`; `sales`, `purchases`, or
+`leads` for `Conversions`; `channel`, `source`, or `network` for `Platform`;
+and `comment`, `review`, `text`, or `feedback` for `Customer_Comment`. The
+Column Mapping Studio allows suggestions to be confirmed or overridden.
+Missing fields are generated with documented, conservative defaults so
+analysis can continue: generated IDs and dates, `General` categories,
+engagements estimated as clicks × 1.8, spend estimated as clicks × 1.5 when
+absent, conversions estimated as clicks × 5%, and revenue estimated as
+conversions × 100. Text mining and sentiment input are hidden if no usable
+comment column is present.
+
+Uploads are automatically saved to the local SQLite study history under the
+provided study name. The selected dataset, currency, and mapping preferences
+are persisted locally and mirrored into the URL query parameters. This
+database is local to the app's filesystem; deployments with ephemeral storage
+need a persistent volume to retain studies between restarts.
+
+The currency selector converts display values using fixed illustrative
+exchange rates relative to USD. It is not a live foreign-exchange service;
+underlying model inputs remain in USD.
 
 ## KPI definitions
 
@@ -155,7 +175,7 @@ constant at the new allocation.
 
 ## Dashboard guide
 
-1. **Executive Overview** — six headline KPIs with prior-period deltas, weekly
+1. **Executive Overview** — headline KPIs with prior-period deltas, weekly
    spend/revenue/conversion trends, platform comparison, spend hierarchy, and
    dynamic strategic recommendations.
 2. **Funnel & Channel Analytics** — impressions-to-conversion funnel, spend/ROI
@@ -166,6 +186,8 @@ constant at the new allocation.
    sentiment analysis, conversion scoring, and platform budget scenario.
 5. **Data Explorer & Audit** — searchable, filtered data with engineered and
    mined fields plus descriptive statistics.
+6. **AI Analyst Co-Pilot** — quick executive prompts and chat grounded in
+   filtered aggregates; uses local Demo Mode when no Gemini key is supplied.
 
 Sidebar filters apply to dashboard analyses and the CSV export. The export
 includes the filtered source rows, engineered KPIs, four-cluster labels,

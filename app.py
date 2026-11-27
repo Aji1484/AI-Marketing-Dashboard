@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import io
 from pathlib import Path
 
 import numpy as np
@@ -12,14 +14,16 @@ import plotly.graph_objects as go
 import streamlit as st
 from sklearn.decomposition import PCA
 
+import database
 from data_mining import cluster_campaigns, detect_anomalies, mine_sentiment_keywords
 from model import (
     engineer_features,
+    normalize_campaign_data,
     predict_conversion,
     predict_sentiment,
+    suggest_column_mapping,
     train_conversion_model,
     train_sentiment_model,
-    validate_schema,
 )
 
 st.set_page_config(
@@ -29,8 +33,10 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-NAVY = "#1E3A8A"
-PALETTE = px.colors.qualitative.Safe
+NAVY = "#09090B"
+PALETTE = ["#09090B", "#3F3F46", "#71717A", "#A1A1AA", "#D4D4D8", "#52525B"]
+px.defaults.template = "plotly_white"
+px.defaults.color_discrete_sequence = PALETTE
 DATA_PATH = Path(__file__).with_name("social_media_marketing_data.csv")
 CURRENCIES = {
     "USD ($)": (1.0, "$"),
@@ -42,6 +48,90 @@ CURRENCIES = {
     "JPY (¥)": (150.0, "¥"),
 }
 MONETARY_COLUMNS = ["Ad_Spend", "Revenue", "CPC", "CPA/CAC"]
+
+try:
+    database.initialize_database()
+except Exception as error:
+    st.error(f"Could not initialize the local workspace database: {error}")
+    st.stop()
+
+try:
+    saved_currency = database.get_preference("currency", "USD ($)") or "USD ($)"
+    saved_dataset = database.get_preference("active_dataset", "generated") or "generated"
+except Exception as error:
+    st.error(f"Could not restore workspace preferences: {error}")
+    st.stop()
+
+query_currency = st.query_params.get("currency")
+query_dataset = st.query_params.get("dataset")
+if query_currency in CURRENCIES:
+    saved_currency = query_currency
+if query_dataset:
+    saved_dataset = query_dataset
+if saved_currency not in CURRENCIES:
+    saved_currency = "USD ($)"
+
+st.markdown(
+    """
+    <style>
+    :root {
+      --ink: #09090B;
+      --muted: #71717A;
+      --line: #E4E4E7;
+      --surface: #F8F9FA;
+    }
+    .stApp { background: #FFFFFF; color: var(--ink); }
+    [data-testid="stHeader"] { background: rgba(255,255,255,.92); }
+    [data-testid="stSidebar"] { background: var(--surface); border-right: 1px solid var(--line); }
+    [data-testid="stSidebar"] * { color: var(--ink); }
+    [data-testid="stMarkdownContainer"] h1,
+    [data-testid="stMarkdownContainer"] h2,
+    [data-testid="stMarkdownContainer"] h3 { color: var(--ink); letter-spacing: -.025em; }
+    [data-testid="stCaptionContainer"], .stCaption { color: var(--muted); }
+    [data-testid="stMetric"] {
+      border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px;
+      background: #FFFFFF; min-height: 100%;
+    }
+    [data-testid="stMetricLabel"] { color: var(--muted); white-space: normal; }
+    [data-testid="stMetricValue"] { color: var(--ink); overflow-wrap: anywhere; }
+    [data-testid="stMetricDelta"] { color: var(--muted) !important; }
+    [data-testid="stAlert"] {
+      background: var(--surface); border: 1px solid var(--line); color: var(--ink);
+    }
+    [data-testid="stAlert"] svg { filter: grayscale(1); }
+    .stButton > button, .stDownloadButton > button {
+      background: var(--ink); color: #FFFFFF; border: 1px solid var(--ink);
+      border-radius: 8px; min-height: 40px;
+    }
+    .stButton > button:hover, .stDownloadButton > button:hover {
+      background: #27272A; border-color: #27272A; color: #FFFFFF;
+    }
+    [data-testid="stTabPanel"] {
+      border: 1px solid var(--line); border-radius: 12px; padding: 20px;
+      margin-top: 12px; background: #FFFFFF;
+    }
+    [data-testid="stHorizontalBlock"] { gap: 16px; }
+    [data-testid="column"]:has([data-testid="stPlotlyChart"]),
+    [data-testid="column"]:has([data-testid="stDataFrame"]) {
+      border: 1px solid var(--line); border-radius: 10px; padding: 12px;
+      background: #FFFFFF;
+    }
+    [data-testid="stDataFrame"], [data-testid="stPlotlyChart"] {
+      border: 1px solid var(--line); border-radius: 9px; overflow: hidden;
+    }
+    [data-testid="stExpander"] { border-color: var(--line); border-radius: 9px; }
+    @media (max-width: 760px) {
+      [data-testid="stTabPanel"] { padding: 12px 8px; }
+      [data-testid="stHorizontalBlock"] { flex-wrap: wrap; gap: 10px; }
+      [data-testid="column"] { flex: 1 1 100% !important; min-width: 100% !important; }
+      [data-testid="stMetric"] { padding: 11px 12px; }
+      [data-testid="stPlotlyChart"] { overflow-x: auto; }
+      [data-testid="stMarkdownContainer"] { overflow-wrap: anywhere; }
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 
 @st.cache_data(show_spinner=False)
@@ -372,6 +462,75 @@ def ask_gemini(
     return response.text.strip()
 
 
+def render_text_mining(frame: pd.DataFrame) -> None:
+    st.subheader("Customer voice: value drivers and pain points")
+    positive_terms, negative_terms = mine_sentiment_keywords(frame)
+    col_a, col_b = st.columns(2)
+    for column, title, terms, color in [
+        (col_a, "Positive value drivers", positive_terms, "#3F3F46"),
+        (col_b, "Negative pain points", negative_terms, "#71717A"),
+    ]:
+        with column:
+            st.markdown(f"**{title}**")
+            if terms.empty:
+                st.info("No comments with usable sentiment labels are available.")
+                continue
+            chart = px.bar(
+                terms,
+                x="Score",
+                y="Keyword",
+                orientation="h",
+                color_discrete_sequence=[color],
+            )
+            chart.update_layout(
+                template="plotly_white",
+                yaxis_title="",
+                xaxis_title="Mean TF-IDF",
+            )
+            st.plotly_chart(chart, width="stretch")
+
+
+def render_sentiment_analyzer(sentiment_model) -> None:
+    st.subheader("Live NLP sentiment analyzer")
+    presets = st.columns(3)
+    samples = [
+        "Love the easy setup and helpful support",
+        "The product arrived and works as described",
+        "Confusing setup and slow support",
+    ]
+    for index, (column, sample) in enumerate(zip(presets, samples)):
+        if column.button(
+            ["Positive sample", "Neutral sample", "Negative sample"][index],
+            key=f"sentiment_preset_{index}",
+        ):
+            st.session_state["sentiment_text"] = sample
+    text = st.text_area(
+        "Enter a customer comment",
+        key="sentiment_text",
+        value=st.session_state.get("sentiment_text", ""),
+        height=110,
+    )
+    if st.button("Analyze sentiment", type="primary"):
+        if sentiment_model is None:
+            st.error("The sentiment model could not be trained from the selected data.")
+        elif not text.strip():
+            st.warning("Enter a comment or choose a sample preset.")
+        else:
+            prediction, confidence, keywords = predict_sentiment(sentiment_model, text)
+            st.metric("Predicted sentiment", prediction, f"{confidence:.1%} confidence")
+            st.caption(
+                "Influential matched words: "
+                + (", ".join(keywords) if keywords else "No known training terms matched.")
+            )
+
+
+def activate_saved_study() -> None:
+    if st.session_state.get("saved_study_history") is not None:
+        st.session_state["data_source_mode"] = "Saved study"
+    elif st.session_state.get("data_source_mode") == "Saved study":
+        st.session_state["data_source_mode"] = "Generated sample data"
+
+
 st.title("Enterprise Digital Marketing Intelligence Workbench")
 st.caption(
     "A decision-support portfolio combining campaign performance, data mining, "
@@ -380,36 +539,126 @@ st.caption(
 
 with st.sidebar:
     st.header("Analyst Controls")
-    currency_label = st.selectbox("Display currency", list(CURRENCIES))
+    refresh_history = False
+    currency_label = st.selectbox(
+        "Display currency",
+        list(CURRENCIES),
+        index=list(CURRENCIES).index(saved_currency),
+        key="display_currency",
+    )
+    saved_studies = database.list_studies()
+    study_ids = [int(study["id"]) for study in saved_studies]
+    query_study_id = (
+        int(saved_dataset.split(":", 1)[1])
+        if saved_dataset.startswith("study:")
+        and saved_dataset.split(":", 1)[1].isdigit()
+        else None
+    )
+    history_selection = st.selectbox(
+        "Saved Studies History",
+        options=[None, *study_ids],
+        index=(
+            study_ids.index(query_study_id) + 1
+            if query_study_id in study_ids
+            else 0
+        ),
+        format_func=lambda study_id: (
+            "Choose a saved study..."
+            if study_id is None
+            else next(
+                f"{study['study_name']} · {study['uploaded_at']}"
+                for study in saved_studies
+                if int(study["id"]) == study_id
+            )
+        ),
+        key="saved_study_history",
+        on_change=activate_saved_study,
+    )
+    if "data_source_mode" not in st.session_state:
+        st.session_state["data_source_mode"] = (
+            "Saved study" if query_study_id in study_ids else "Generated sample data"
+        )
     exchange_rate, currency_symbol = CURRENCIES[currency_label]
+    try:
+        database.set_preference("currency", currency_label)
+        st.query_params["currency"] = currency_label
+    except Exception as error:
+        st.error(f"Could not persist currency preference: {error}")
     gemini_api_key = st.text_input(
         "Google Gemini API key (optional)",
         type="password",
         help="Used only when you submit a co-pilot prompt. The filtered aggregate summary and prompt are sent to Gemini.",
     )
+    source_options = ["Generated sample data", "Upload custom CSV", "Saved study"]
     data_source = st.radio(
         "Data source",
-        ["Generated sample data", "Upload custom CSV"],
-        help="Custom files must contain all 14 documented source columns.",
+        source_options,
+        key="data_source_mode",
+        help="Uploaded files are saved in the local SQLite workspace for later reload.",
     )
+    active_dataset = saved_dataset
     uploaded_file = None
+    uploaded_bytes = None
     if data_source == "Upload custom CSV":
         uploaded_file = st.file_uploader("Upload campaign CSV", type=["csv"])
+        if uploaded_file is not None:
+            uploaded_bytes = uploaded_file.getvalue()
+            upload_hash = hashlib.sha256(uploaded_bytes).hexdigest()
+            study_name = st.text_input(
+                "Study name",
+                value=Path(uploaded_file.name).stem,
+                key=f"study_name_{upload_hash[:12]}",
+            )
+            try:
+                active_study_id = database.save_study(
+                    study_name, uploaded_file.name, uploaded_bytes
+                )
+                upload_signature = f"{upload_hash}:{study_name.strip()}"
+                if st.session_state.get("last_saved_upload_signature") != upload_signature:
+                    st.session_state["last_saved_upload_signature"] = upload_signature
+                    refresh_history = True
+                    st.success("Uploaded study saved to local history.")
+            except Exception as error:
+                st.error(f"Could not save uploaded study: {error}")
+                st.stop()
+            active_dataset = f"study:{active_study_id}"
+    elif data_source == "Saved study":
+        if history_selection is None:
+            st.info("Choose a study from Saved Studies History.")
+            st.stop()
+        active_study_id = int(history_selection)
+        active_dataset = f"study:{active_study_id}"
+    else:
+        active_dataset = "generated"
+    try:
+        database.set_preference("active_dataset", active_dataset)
+        st.query_params["dataset"] = active_dataset
+    except Exception as error:
+        st.error(f"Could not persist active dataset: {error}")
+    if refresh_history:
+        st.rerun()
 
 if data_source == "Upload custom CSV" and uploaded_file is None:
-    st.info("Upload a CSV in the sidebar, or switch to the generated sample dataset.")
+    st.info("Upload a CSV in the sidebar, or choose another dataset source.")
     st.stop()
 
 try:
     if data_source == "Upload custom CSV":
-        source_data = pd.read_csv(uploaded_file)
+        raw_data = pd.read_csv(io.BytesIO(uploaded_bytes))
+        source_name = uploaded_file.name
+    elif data_source == "Saved study":
+        saved_study = database.load_study(active_study_id)
+        if saved_study is None:
+            st.error("The selected saved study no longer exists.")
+            st.stop()
+        raw_data = pd.read_csv(io.BytesIO(saved_study["csv_data"]))
+        source_name = saved_study["original_filename"]
     else:
         if not DATA_PATH.exists():
             st.error("Sample data is missing. Run `python generate_sample_data.py` first.")
             st.stop()
-        source_data = load_generated_data(
-            str(DATA_PATH), DATA_PATH.stat().st_mtime
-        )
+        raw_data = load_generated_data(str(DATA_PATH), DATA_PATH.stat().st_mtime)
+        source_name = DATA_PATH.name
 except (
     UnicodeDecodeError,
     pd.errors.EmptyDataError,
@@ -420,51 +669,73 @@ except (
     st.error(f"Could not read the selected CSV: {error}")
     st.stop()
 
-schema_errors = validate_schema(source_data)
-if schema_errors:
-    st.error("The selected dataset does not meet the required schema.")
-    for issue in schema_errors:
-        st.write(f"- {issue}")
-    st.stop()
+suggested_mapping = suggest_column_mapping(raw_data)
+mapping_fingerprint = hashlib.sha256(
+    (source_name + "|" + "|".join(map(str, raw_data.columns))).encode("utf-8")
+).hexdigest()
+mapping_key = f"mapping:{mapping_fingerprint}"
+mapping_json = database.get_preference(mapping_key)
+if mapping_json:
+    try:
+        stored_mapping = json.loads(mapping_json)
+        suggested_mapping.update(
+            {
+                canonical: source
+                for canonical, source in stored_mapping.items()
+                if source is None or source in raw_data.columns
+            }
+        )
+    except (TypeError, json.JSONDecodeError):
+        pass
 
-source_data["Date"] = pd.to_datetime(source_data["Date"], errors="coerce")
-numeric_columns = [
-    "Impressions",
-    "Clicks",
-    "Engagement_Count",
-    "Ad_Spend",
-    "Conversions",
-    "Revenue",
-]
-for numeric_column in numeric_columns:
-    source_data[numeric_column] = pd.to_numeric(
-        source_data[numeric_column], errors="coerce"
-    )
-source_data[numeric_columns] = source_data[numeric_columns].replace(
-    [np.inf, -np.inf], np.nan
-)
-source_row_count = len(source_data)
-source_data = source_data.dropna(
-    subset=[
-        "Date",
-        "Impressions",
-        "Clicks",
-        "Engagement_Count",
-        "Ad_Spend",
-        "Conversions",
-        "Revenue",
-    ]
-).copy()
-if len(source_data) < source_row_count:
-    st.info(
-        f"Excluded {source_row_count - len(source_data):,} row(s) with invalid dates "
-        "or non-numeric campaign metrics."
-    )
-if source_data.empty:
-    st.error("No rows remain after parsing dates and numeric campaign metrics.")
+nonstandard_headers = any(
+    suggested_mapping.get(canonical) != canonical
+    for canonical in suggested_mapping
+) or set(raw_data.columns) != set(suggested_mapping)
+column_mapping = dict(suggested_mapping)
+if data_source != "Generated sample data" and nonstandard_headers:
+    with st.expander("Column Mapping Studio", expanded=True):
+        st.caption(
+            "Review the suggested one-to-one mapping. Unmapped fields receive safe defaults; "
+            "select a source column to override any suggestion."
+        )
+        mapping_columns = st.columns(2)
+        raw_headers = list(raw_data.columns)
+        for index, canonical in enumerate(suggested_mapping):
+            options = ["(Generate default)", *raw_headers]
+            suggested_source = suggested_mapping[canonical]
+            default_index = (
+                options.index(suggested_source)
+                if suggested_source in options
+                else 0
+            )
+            selection = mapping_columns[index % 2].selectbox(
+                canonical.replace("_", " "),
+                options,
+                index=default_index,
+                key=f"column_map_{mapping_fingerprint}_{canonical}",
+            )
+            column_mapping[canonical] = (
+                None if selection == "(Generate default)" else selection
+            )
+        try:
+            database.set_preference(mapping_key, json.dumps(column_mapping))
+        except Exception as error:
+            st.error(f"Could not save the column mapping preference: {error}")
+
+try:
+    source_data, schema_flags = normalize_campaign_data(raw_data, column_mapping)
+except (KeyError, TypeError, ValueError) as error:
+    st.error(f"Could not normalize this dataset: {error}")
     st.stop()
-source_data["Customer_Comment"] = source_data["Customer_Comment"].fillna("").astype(str)
-source_data["Actual_Sentiment"] = source_data["Actual_Sentiment"].fillna("Unknown").astype(str)
+if data_source != "Generated sample data":
+    missing_defaults = [
+        canonical.replace("_", " ")
+        for canonical, source in column_mapping.items()
+        if source is None
+    ]
+    if missing_defaults:
+        st.info("Generated sensible defaults for: " + ", ".join(missing_defaults) + ".")
 full_data = engineer_features(source_data)
 
 with st.sidebar:
@@ -552,7 +823,11 @@ except (ValueError, KeyError) as error:
     analyzed_full["High_Conversion_Probability"] = np.nan
 
 try:
-    sentiment_model = train_sentiment_model(source_data)
+    sentiment_model = (
+        train_sentiment_model(source_data)
+        if schema_flags["text_available"] and schema_flags["sentiment_available"]
+        else None
+    )
 except (ValueError, KeyError) as error:
     sentiment_model = None
     st.warning(f"Sentiment model unavailable: {error}")
@@ -680,7 +955,7 @@ with tabs[0]:
             name="Conversions",
             yaxis="y2",
             mode="lines+markers",
-            line={"color": "#F97316"},
+            line={"color": "#52525B"},
         )
     )
     trend.update_layout(
@@ -717,7 +992,7 @@ with tabs[0]:
             y="Value",
             color="Metric",
             barmode="group",
-            color_discrete_sequence=[NAVY, "#38BDF8", "#F97316"],
+            color_discrete_sequence=PALETTE[:3],
         )
         chart.update_layout(template="plotly_white", legend_title="")
         chart.update_yaxes(title=f"Amount in {currency_label} / conversions")
@@ -732,7 +1007,7 @@ with tabs[0]:
             path=["Platform", "Campaign_Type", "Target_Audience"],
             values="Ad_Spend",
             color="ROI (%)",
-            color_continuous_scale="RdYlGn",
+            color_continuous_scale="Greys",
             hover_data={"Ad_Spend": ":,.2f", "ROI (%)": ":.1f"},
         )
         chart.update_traces(
@@ -754,13 +1029,24 @@ with tabs[0]:
     )
     if not platform_rollup.empty and not audience_rollup.empty:
         best_platform = platform_rollup["roi"].idxmax()
-        costly_platform = platform_rollup["cac"].idxmax()
+        valid_cac = platform_rollup["cac"].dropna()
+        costly_platform = (
+            valid_cac.idxmax()
+            if not valid_cac.empty
+            else platform_rollup["roi"].idxmin()
+        )
         best_audience = audience_rollup["revenue"].idxmax()
         best_roi = platform_rollup.loc[best_platform, "roi"]
         leak_cac = platform_rollup.loc[costly_platform, "cac"]
         recommendations = [
             f"**Best ROI channel:** {best_platform} leads with an average ROI of {best_roi:.1f}%.",
-            f"**Highest CAC leak:** {costly_platform} averages {money(leak_cac, currency_symbol, exchange_rate)} per conversion; review targeting and bids.",
+            (
+                f"**Highest CAC leak:** {costly_platform} averages "
+                f"{money(leak_cac, currency_symbol, exchange_rate)} per conversion; "
+                "review targeting and bids."
+                if np.isfinite(leak_cac)
+                else "**CAC review:** No attributed conversions are available to calculate CAC in this view."
+            ),
             f"**Top audience segment:** {best_audience} contributes the most revenue in the selected view.",
             f"**Budget action:** Test shifting 5–10% of spend from {costly_platform} toward {best_platform}, then validate incrementality.",
         ]
@@ -781,7 +1067,7 @@ with tabs[1]:
             y=funnel_labels,
             x=funnel_values,
             textinfo="value+percent initial",
-            marker={"color": [NAVY, "#2563EB", "#38BDF8", "#F97316"]},
+            marker={"color": ["#09090B", "#3F3F46", "#71717A", "#A1A1AA"]},
         )
     )
     funnel.update_layout(title="Campaign conversion funnel", template="plotly_white")
@@ -848,7 +1134,7 @@ with tabs[1]:
     )
     chart = px.imshow(
         heatmap,
-        color_continuous_scale="RdYlGn",
+        color_continuous_scale="Greys",
         aspect="auto",
         labels={"color": "Mean ROI (%)"},
         text_auto=".1f",
@@ -943,7 +1229,7 @@ with tabs[2]:
         correlation = numeric[correlation_columns].corr(method="pearson")
         chart = px.imshow(
             correlation,
-            color_continuous_scale="RdBu",
+            color_continuous_scale="Greys",
             zmin=-1,
             zmax=1,
             text_auto=".2f",
@@ -980,25 +1266,10 @@ with tabs[2]:
             hide_index=True,
         )
 
-    st.subheader("Customer voice: value drivers and pain points")
-    positive_terms, negative_terms = mine_sentiment_keywords(filtered)
-    col_a, col_b = st.columns(2)
-    with col_a:
-        st.markdown("**Positive value drivers**")
-        if positive_terms.empty:
-            st.info("No positive comments available.")
-        else:
-            chart = px.bar(positive_terms, x="Score", y="Keyword", orientation="h", color_discrete_sequence=["#16A34A"])
-            chart.update_layout(template="plotly_white", yaxis_title="", xaxis_title="Mean TF-IDF")
-            st.plotly_chart(chart, width="stretch")
-    with col_b:
-        st.markdown("**Negative pain points**")
-        if negative_terms.empty:
-            st.info("No negative comments available.")
-        else:
-            chart = px.bar(negative_terms, x="Score", y="Keyword", orientation="h", color_discrete_sequence=["#DC2626"])
-            chart.update_layout(template="plotly_white", yaxis_title="", xaxis_title="Mean TF-IDF")
-            st.plotly_chart(chart, width="stretch")
+    if schema_flags["text_available"]:
+        render_text_mining(filtered)
+    else:
+        st.caption("Text mining is hidden because this dataset has no customer-comment column.")
 
 with tabs[3]:
     st.header("AI Prediction & What-If Simulator")
@@ -1027,34 +1298,10 @@ with tabs[3]:
 
     left, middle, right = st.columns(3)
     with left:
-        st.subheader("Live NLP sentiment analyzer")
-        presets = st.columns(3)
-        samples = [
-            "Love the easy setup and helpful support",
-            "The product arrived and works as described",
-            "Confusing setup and slow support",
-        ]
-        for index, (column, sample) in enumerate(zip(presets, samples)):
-            if column.button(["Positive sample", "Neutral sample", "Negative sample"][index], key=f"sentiment_preset_{index}"):
-                st.session_state["sentiment_text"] = sample
-        text = st.text_area(
-            "Enter a customer comment",
-            key="sentiment_text",
-            value=st.session_state.get("sentiment_text", ""),
-            height=110,
-        )
-        if st.button("Analyze sentiment", type="primary"):
-            if sentiment_model is None:
-                st.error("The sentiment model could not be trained from the selected data.")
-            elif not text.strip():
-                st.warning("Enter a comment or choose a sample preset.")
-            else:
-                prediction, confidence, keywords = predict_sentiment(sentiment_model, text)
-                st.metric("Predicted sentiment", prediction, f"{confidence:.1%} confidence")
-                st.caption(
-                    "Influential matched words: "
-                    + (", ".join(keywords) if keywords else "No known training terms matched.")
-                )
+        if schema_flags["text_available"]:
+            render_sentiment_analyzer(sentiment_model)
+        else:
+            st.caption("Sentiment analysis is hidden because there is no customer-comment column.")
 
     with middle:
         st.subheader("Campaign conversion predictor")
@@ -1187,7 +1434,9 @@ with tabs[4]:
         explorer = explorer.loc[search_mask]
     st.dataframe(explorer, width="stretch", hide_index=True)
     st.subheader("Descriptive statistics")
-    descriptive = display_export.describe(include="all").T
+    descriptive = label_currency_columns(
+        display_export, currency_label
+    ).describe(include="all").T
     for column in descriptive.select_dtypes(include=["object"]).columns:
         descriptive[column] = descriptive[column].map(
             lambda value: str(value) if pd.notna(value) else ""

@@ -36,6 +36,20 @@ def cluster_campaigns(
 ) -> tuple[pd.DataFrame, pd.DataFrame, float | None]:
     """Scale campaign KPIs, cluster them, and assign interpretable profile names."""
     result = data.copy()
+    if "Campaign_ID" not in result:
+        result["Campaign_ID"] = [f"AUTO-{index:06d}" for index in range(1, len(result) + 1)]
+    if "Platform" not in result:
+        result["Platform"] = "General"
+    for column in [
+        "Ad_Spend",
+        "CTR (%)",
+        "CPA/CAC",
+        "ROI (%)",
+        "Revenue",
+    ]:
+        if column not in result:
+            result[column] = 0.0
+        result[column] = pd.to_numeric(result[column], errors="coerce")
     usable = [column for column in CLUSTER_FEATURES if column in result.columns]
     if len(result) < max(3, n_clusters) or len(usable) < 2:
         result["Cluster_ID"] = -1

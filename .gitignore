@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.py[cod]
+workbench.sqlite3
+workbench.sqlite3-shm
+workbench.sqlite3-wal
