@@ -102,8 +102,10 @@ settings across devices; CSV files can also be restored as new workspaces.
 
 The SQLite database is local to the app's filesystem. Deployments with
 ephemeral storage need a persistent volume to retain workspaces between
-restarts. The active workspace ID is reflected in the URL for convenient
-workspace selection in the current browser.
+restarts. The app creates a random visitor ID (`sid`) in the URL and scopes
+workspaces and preferences to it. Opening the base URL creates an isolated
+workspace session; sharing a URL that includes `sid` shares access to that
+visitor's workspaces, so treat it like a private access link.
 
 The currency selector converts display values using fixed illustrative
 exchange rates relative to USD. It is not a live foreign-exchange service;

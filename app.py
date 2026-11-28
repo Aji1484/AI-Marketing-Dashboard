@@ -7,6 +7,7 @@ import html
 import json
 import hashlib
 import io
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -56,9 +57,14 @@ CURRENCIES = {
 }
 MONETARY_COLUMNS = ["Ad_Spend", "Revenue", "CPC", "CPA/CAC"]
 
+sid = str(st.query_params.get("sid", "")).strip()
+if not sid:
+    sid = uuid.uuid4().hex[:10]
+    st.query_params["sid"] = sid
+
 try:
-    database.initialize_database()
-    available_workspaces = database.list_workspaces()
+    database.initialize_database(session_id=sid)
+    available_workspaces = database.list_workspaces(session_id=sid)
 except Exception as error:
     st.error(f"Could not initialize workspace storage: {error}")
     st.stop()
@@ -68,13 +74,22 @@ default_workspace = next(
     for workspace in available_workspaces
     if workspace["name"] == database.DEFAULT_WORKSPACE_NAME
 )
-workspace_key = "active_workspace_id"
-pending_workspace_id = st.session_state.pop("_pending_workspace_id", None)
+workspace_key = f"active_workspace_id_{sid}"
+pending_workspace_id = st.session_state.pop(f"_pending_workspace_id_{sid}", None)
 if pending_workspace_id is not None:
     st.session_state[workspace_key] = int(pending_workspace_id)
 if workspace_key not in st.session_state:
     try:
-        requested_workspace_id = int(st.query_params.get("workspace", default_workspace["id"]))
+        requested_workspace_id = int(
+            st.query_params.get(
+                "workspace",
+                database.get_preference(
+                    "active_workspace_id",
+                    str(default_workspace["id"]),
+                    session_id=sid,
+                ),
+            )
+        )
     except (TypeError, ValueError):
         requested_workspace_id = int(default_workspace["id"])
     valid_workspace_ids = {int(item["id"]) for item in available_workspaces}
@@ -84,11 +99,12 @@ if workspace_key not in st.session_state:
         else int(default_workspace["id"])
     )
 workspace_id = int(st.session_state[workspace_key])
-active_workspace = database.get_workspace(workspace_id)
+active_workspace = database.get_workspace(workspace_id, session_id=sid)
 if active_workspace is None:
     workspace_id = int(default_workspace["id"])
     st.session_state[workspace_key] = workspace_id
-    active_workspace = database.get_workspace(workspace_id)
+    active_workspace = database.get_workspace(workspace_id, session_id=sid)
+database.set_preference("active_workspace_id", str(workspace_id), session_id=sid)
 
 st.markdown(
     """
@@ -772,7 +788,10 @@ st.markdown(
 
 with st.sidebar:
     st.header("Workspace / Project Manager")
-    available_workspaces = database.list_workspaces()
+    st.caption(
+        "Projects are isolated to this visitor link. Opening the base URL creates a separate workspace."
+    )
+    available_workspaces = database.list_workspaces(session_id=sid)
     workspace_ids = [int(item["id"]) for item in available_workspaces]
     if workspace_id not in workspace_ids:
         workspace_id = int(default_workspace["id"])
@@ -787,7 +806,7 @@ with st.sidebar:
     )
     workspace_id = int(selected_workspace_id)
     st.query_params["workspace"] = str(workspace_id)
-    active_workspace = database.get_workspace(workspace_id)
+    active_workspace = database.get_workspace(workspace_id, session_id=sid)
     if active_workspace is None:
         st.error("The selected workspace could not be loaded.")
         st.stop()
@@ -804,7 +823,10 @@ with st.sidebar:
     )
     exchange_rate, currency_symbol = CURRENCIES[currency_label]
     try:
-        database.update_workspace(workspace_id, currency=currency_label)
+        database.update_workspace(
+            workspace_id, currency=currency_label, session_id=sid
+        )
+        database.set_preference("currency", currency_label, session_id=sid)
     except Exception as error:
         st.error(f"Could not persist currency preference: {error}")
     st.caption(
@@ -840,19 +862,20 @@ with st.sidebar:
             saved_filters = json.loads(active_workspace["filters_json"] or "{}")
             saved_mapping = json.loads(active_workspace["mapping_json"] or "{}")
             new_workspace_id = database.create_workspace(
-                project_name,
-                project_source,
-                project_bytes,
-                currency_label,
-                saved_filters,
-                saved_mapping,
+                session_id=sid,
+                name=project_name,
+                csv_data=project_bytes,
+                currency=currency_label,
+                filters=saved_filters,
+                source_file=project_source,
+                mapping=saved_mapping,
             )
         except (ValueError, OSError, json.JSONDecodeError) as error:
             st.error(f"Could not save this project: {error}")
         except Exception as error:
             st.error(f"Could not save this project: {error}")
         else:
-            st.session_state["_pending_workspace_id"] = new_workspace_id
+            st.session_state[f"_pending_workspace_id_{sid}"] = new_workspace_id
             st.rerun()
 
     with st.expander("Rename or delete this project"):
@@ -868,7 +891,7 @@ with st.sidebar:
                 rename_clicked = st.form_submit_button("Rename Project")
             if rename_clicked:
                 try:
-                    database.rename_workspace(workspace_id, renamed)
+                    database.rename_workspace(sid, workspace_id, renamed)
                 except Exception as error:
                     st.error(f"Could not rename this project: {error}")
                 else:
@@ -883,16 +906,16 @@ with st.sidebar:
                 disabled=not confirm_delete,
             ):
                 try:
-                    database.delete_workspace(workspace_id)
+                    database.delete_workspace(workspace_id, session_id=sid)
                 except Exception as error:
                     st.error(f"Could not delete this project: {error}")
                 else:
-                    st.session_state["_pending_workspace_id"] = int(default_workspace["id"])
+                    st.session_state[f"_pending_workspace_id_{sid}"] = int(default_workspace["id"])
                     st.rerun()
 
     st.download_button(
         "Download Workspace Backup (.json)",
-        data=database.export_workspace(workspace_id),
+        data=database.export_workspace(workspace_id, session_id=sid),
         file_name=f"{active_workspace['name']}.json",
         mime="application/json",
         width="stretch",
@@ -911,18 +934,21 @@ with st.sidebar:
         try:
             backup_bytes = backup_file.getvalue()
             if Path(backup_file.name).suffix.casefold() == ".json":
-                restored_workspace_id = database.restore_workspace(backup_bytes)
+                restored_workspace_id = database.restore_workspace(
+                    backup_bytes, session_id=sid
+                )
             else:
                 restored_workspace_id = database.create_workspace(
-                    Path(backup_file.name).stem,
-                    backup_file.name,
-                    backup_bytes,
-                    currency_label,
+                    session_id=sid,
+                    name=Path(backup_file.name).stem,
+                    source_file=backup_file.name,
+                    csv_data=backup_bytes,
+                    currency=currency_label,
                 )
         except Exception as error:
             st.error(f"Could not restore this backup: {error}")
         else:
-            st.session_state["_pending_workspace_id"] = restored_workspace_id
+            st.session_state[f"_pending_workspace_id_{sid}"] = restored_workspace_id
             st.rerun()
 
     gemini_api_key = st.text_input(
@@ -1007,7 +1033,9 @@ if source_name != DATA_PATH.name and nonstandard_headers:
             )
         if not uploaded_file:
             try:
-                database.update_workspace(workspace_id, mapping=column_mapping)
+                database.update_workspace(
+                    workspace_id, mapping=column_mapping, session_id=sid
+                )
             except Exception as error:
                 st.error(f"Could not save the column mapping: {error}")
 
@@ -1161,6 +1189,7 @@ with st.sidebar:
                 "z_threshold": z_threshold,
                 "exclude_anomalies": exclude_anomalies,
             },
+            session_id=sid,
         )
     except Exception as error:
         st.error(f"Could not persist filter preferences: {error}")
