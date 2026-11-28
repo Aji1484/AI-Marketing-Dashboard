@@ -38,6 +38,10 @@ def init_db() -> None:
         conn.commit()
 
 
+def initialize_database() -> None:
+    init_db()
+
+
 def list_workspaces() -> List[Dict[str, Any]]:
     init_db()
     with _get_conn() as conn:
@@ -53,11 +57,14 @@ def get_workspaces() -> List[Dict[str, Any]]:
 
 def save_workspace(
     name: str,
-    csv_data: str,
+    csv_data: str = "",
     currency: str = "USD ($)",
     filters: Optional[Dict[str, Any]] = None,
+    **kwargs: Any,
 ) -> None:
     init_db()
+    if not csv_data and "df_csv" in kwargs:
+        csv_data = kwargs["df_csv"]
     now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
     filters_str = json.dumps(filters or {})
     with _get_conn() as conn:
