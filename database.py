@@ -1,4 +1,4 @@
-import json, sqlite3
+import base64, json, sqlite3
 from datetime import datetime
 from pathlib import Path
 
@@ -133,6 +133,34 @@ def delete_workspace(identifier):
         else:
             c.execute("DELETE FROM workspaces WHERE name = ? AND name != ?", (str(identifier), DEFAULT_WORKSPACE_NAME))
         c.commit()
+
+
+def export_workspace(identifier=None):
+    d = load_workspace(identifier)
+    payload = {
+        "name": d["name"],
+        "source_file": d["source_file"],
+        "currency": d["currency"],
+        "filters": d["filters"],
+        "created_at": d["created_at"],
+        "updated_at": d["updated_at"],
+        "csv_data_b64": base64.b64encode(_to_bytes(d["csv_data"])).decode("ascii"),
+    }
+    return json.dumps(payload, indent=2)
+
+
+def import_workspace(raw_json):
+    if isinstance(raw_json, (bytes, memoryview)):
+        raw_json = bytes(raw_json).decode("utf-8", errors="ignore")
+    payload = json.loads(raw_json) if isinstance(raw_json, str) else dict(raw_json)
+    csv_bytes = base64.b64decode(payload["csv_data_b64"]) if payload.get("csv_data_b64") else _to_bytes(payload.get("csv_data", b""))
+    return save_workspace(
+        name=payload.get("name") or f"Imported Study {datetime.utcnow().strftime('%H%M%S')}",
+        csv_data=csv_bytes,
+        currency=payload.get("currency", "USD ($)"),
+        filters=payload.get("filters", {}),
+        source_file=payload.get("source_file", "imported.csv"),
+    )
 
 
 def set_preference(key, value):
