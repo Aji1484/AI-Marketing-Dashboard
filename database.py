@@ -2,7 +2,7 @@ import json
 import sqlite3
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "workbench.sqlite3"
@@ -82,12 +82,13 @@ def save_workspace(
     currency: str = "USD ($)",
     filters: Optional[Dict[str, Any]] = None,
     **kwargs: Any,
-) -> None:
+) -> int:
     init_db()
     if not csv_data and "df_csv" in kwargs:
         csv_data = kwargs["df_csv"]
     now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
     filters_str = json.dumps(filters or {})
+    clean_name = name.strip() or DEFAULT_WORKSPACE_NAME
     with _get_conn() as conn:
         conn.execute(
             """
@@ -99,21 +100,44 @@ def save_workspace(
                 filters_json = excluded.filters_json,
                 updated_at = excluded.updated_at
             """,
-            (name.strip(), csv_data, currency, filters_str, now),
+            (clean_name, csv_data, currency, filters_str, now),
         )
         conn.commit()
+        row = conn.execute(
+            "SELECT id FROM workspaces WHERE name = ?", (clean_name,)
+        ).fetchone()
+    return int(row["id"]) if row else 1
 
 
-def load_workspace(name: str) -> Optional[Dict[str, Any]]:
+def load_workspace(identifier: Union[int, str, None] = None) -> Dict[str, Any]:
     init_db()
     with _get_conn() as conn:
-        row = conn.execute(
-            "SELECT * FROM workspaces WHERE name = ?", (name,)
-        ).fetchone()
-    if not row:
-        return None
-    data = dict(row)
-    if not data.get("csv_data") and name == DEFAULT_WORKSPACE_NAME:
+        row = None
+        if isinstance(identifier, int):
+            row = conn.execute(
+                "SELECT * FROM workspaces WHERE id = ?", (identifier,)
+            ).fetchone()
+        elif isinstance(identifier, str) and identifier.strip():
+            row = conn.execute(
+                "SELECT * FROM workspaces WHERE name = ?", (identifier.strip(),)
+            ).fetchone()
+            if not row and identifier.isdigit():
+                row = conn.execute(
+                    "SELECT * FROM workspaces WHERE id = ?", (int(identifier),)
+                ).fetchone()
+        if not row:
+            row = conn.execute(
+                "SELECT * FROM workspaces WHERE name = ?", (DEFAULT_WORKSPACE_NAME,)
+            ).fetchone()
+    data = dict(row) if row else {
+        "id": 1,
+        "name": DEFAULT_WORKSPACE_NAME,
+        "csv_data": _read_default_csv(),
+        "currency": "USD ($)",
+        "filters_json": "{}",
+        "updated_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC"),
+    }
+    if not data.get("csv_data") and data.get("name") == DEFAULT_WORKSPACE_NAME:
         data["csv_data"] = _read_default_csv()
     try:
         data["filters"] = json.loads(data.get("filters_json") or "{}")
@@ -122,16 +146,23 @@ def load_workspace(name: str) -> Optional[Dict[str, Any]]:
     return data
 
 
-def get_workspace(name: str) -> Optional[Dict[str, Any]]:
-    return load_workspace(name)
+def get_workspace(identifier: Union[int, str, None] = None) -> Dict[str, Any]:
+    return load_workspace(identifier)
 
 
-def delete_workspace(name: str) -> None:
-    if name == DEFAULT_WORKSPACE_NAME:
-        return
+def delete_workspace(identifier: Union[int, str]) -> None:
     init_db()
     with _get_conn() as conn:
-        conn.execute("DELETE FROM workspaces WHERE name = ?", (name,))
+        if isinstance(identifier, int) or (isinstance(identifier, str) and identifier.isdigit()):
+            conn.execute(
+                "DELETE FROM workspaces WHERE id = ? AND name != ?",
+                (int(identifier), DEFAULT_WORKSPACE_NAME),
+            )
+        else:
+            conn.execute(
+                "DELETE FROM workspaces WHERE name = ? AND name != ?",
+                (str(identifier), DEFAULT_WORKSPACE_NAME),
+            )
         conn.commit()
 
 
