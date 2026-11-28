@@ -10,6 +10,19 @@ DEFAULT_CSV_PATH = BASE_DIR / "social_media_marketing_data.csv"
 DEFAULT_WORKSPACE_NAME = "Default Sample Study"
 
 
+class SafeWorkspaceDict(dict):
+    def __getitem__(self, key: str) -> Any:
+        if key in self:
+            return super().__getitem__(key)
+        if key in ("source_file", "file_name", "source_name", "filename"):
+            return "social_media_marketing_data.csv"
+        if key in ("csv_data", "data", "raw_bytes"):
+            return b""
+        if key == "filters":
+            return {}
+        return ""
+
+
 def _get_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
@@ -41,7 +54,7 @@ def init_db() -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT UNIQUE NOT NULL,
                 csv_data BLOB NOT NULL,
-                file_name TEXT DEFAULT 'social_media_marketing_data.csv',
+                source_file TEXT DEFAULT 'social_media_marketing_data.csv',
                 currency TEXT DEFAULT 'USD ($)',
                 filters_json TEXT DEFAULT '{}',
                 created_at TEXT NOT NULL,
@@ -56,8 +69,8 @@ def init_db() -> None:
         if "created_at" not in cols:
             conn.execute("ALTER TABLE workspaces ADD COLUMN created_at TEXT DEFAULT ''")
             conn.execute("UPDATE workspaces SET created_at = updated_at WHERE created_at = '' OR created_at IS NULL")
-        if "file_name" not in cols:
-            conn.execute("ALTER TABLE workspaces ADD COLUMN file_name TEXT DEFAULT 'data.csv'")
+        if "source_file" not in cols:
+            conn.execute("ALTER TABLE workspaces ADD COLUMN source_file TEXT DEFAULT 'social_media_marketing_data.csv'")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS preferences (
@@ -72,7 +85,7 @@ def init_db() -> None:
         if not row:
             conn.execute(
                 """
-                INSERT INTO workspaces (name, csv_data, file_name, currency, filters_json, created_at, updated_at)
+                INSERT INTO workspaces (name, csv_data, source_file, currency, filters_json, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
@@ -96,15 +109,17 @@ def list_workspaces() -> List[Dict[str, Any]]:
     init_db()
     with _get_conn() as conn:
         rows = conn.execute(
-            "SELECT id, name, file_name, currency, created_at, updated_at FROM workspaces ORDER BY id ASC"
+            "SELECT id, name, source_file, currency, created_at, updated_at FROM workspaces ORDER BY id ASC"
         ).fetchall()
     result = []
     for r in rows:
-        item = dict(r)
+        item = SafeWorkspaceDict(dict(r))
         if not item.get("created_at"):
             item["created_at"] = item.get("updated_at", "")
-        if not item.get("file_name"):
-            item["file_name"] = "data.csv"
+        src = item.get("source_file") or "social_media_marketing_data.csv"
+        item["source_file"] = src
+        item["file_name"] = src
+        item["source_name"] = src
         result.append(item)
     return result
 
@@ -118,29 +133,31 @@ def save_workspace(
     csv_data: Union[bytes, str] = b"",
     currency: str = "USD ($)",
     filters: Optional[Dict[str, Any]] = None,
-    file_name: str = "data.csv",
+    source_file: str = "data.csv",
+    file_name: Optional[str] = None,
     **kwargs: Any,
 ) -> int:
     init_db()
     if not csv_data and "df_csv" in kwargs:
         csv_data = kwargs["df_csv"]
     raw_bytes = _to_bytes(csv_data)
+    src = file_name or source_file or kwargs.get("source_name") or "data.csv"
     now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
     filters_str = json.dumps(filters or {})
     clean_name = name.strip() or DEFAULT_WORKSPACE_NAME
     with _get_conn() as conn:
         conn.execute(
             """
-            INSERT INTO workspaces (name, csv_data, file_name, currency, filters_json, created_at, updated_at)
+            INSERT INTO workspaces (name, csv_data, source_file, currency, filters_json, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(name) DO UPDATE SET
                 csv_data = excluded.csv_data,
-                file_name = excluded.file_name,
+                source_file = excluded.source_file,
                 currency = excluded.currency,
                 filters_json = excluded.filters_json,
                 updated_at = excluded.updated_at
             """,
-            (clean_name, raw_bytes, file_name, currency, filters_str, now, now),
+            (clean_name, raw_bytes, src, currency, filters_str, now, now),
         )
         conn.commit()
         row = conn.execute(
@@ -155,13 +172,14 @@ def update_workspace(
     csv_data: Union[bytes, str, None] = None,
     currency: Optional[str] = None,
     filters: Optional[Dict[str, Any]] = None,
+    source_file: Optional[str] = None,
     file_name: Optional[str] = None,
     **kwargs: Any,
 ) -> None:
     existing = load_workspace(identifier)
     target_name = (name or existing.get("name") or DEFAULT_WORKSPACE_NAME).strip()
     target_bytes = _to_bytes(csv_data) if csv_data is not None else _to_bytes(existing.get("csv_data", b""))
-    target_file = file_name or existing.get("file_name") or "data.csv"
+    target_src = file_name or source_file or kwargs.get("source_name") or existing.get("source_file") or "data.csv"
     target_currency = currency if currency is not None else existing.get("currency", "USD ($)")
     target_filters = filters if filters is not None else existing.get("filters", {})
     now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -170,10 +188,10 @@ def update_workspace(
             conn.execute(
                 """
                 UPDATE workspaces
-                SET name = ?, csv_data = ?, file_name = ?, currency = ?, filters_json = ?, updated_at = ?
+                SET name = ?, csv_data = ?, source_file = ?, currency = ?, filters_json = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (target_name, target_bytes, target_file, target_currency, json.dumps(target_filters), now, existing["id"]),
+                (target_name, target_bytes, target_src, target_currency, json.dumps(target_filters), now, existing["id"]),
             )
             conn.commit()
             return
@@ -182,12 +200,12 @@ def update_workspace(
         csv_data=target_bytes,
         currency=target_currency,
         filters=target_filters,
-        file_name=target_file,
+        source_file=target_src,
         **kwargs,
     )
 
 
-def load_workspace(identifier: Union[int, str, None] = None) -> Dict[str, Any]:
+def load_workspace(identifier: Union[int, str, None] = None) -> SafeWorkspaceDict:
     init_db()
     with _get_conn() as conn:
         row = None
@@ -208,21 +226,23 @@ def load_workspace(identifier: Union[int, str, None] = None) -> Dict[str, Any]:
                 "SELECT * FROM workspaces WHERE name = ?", (DEFAULT_WORKSPACE_NAME,)
             ).fetchone()
     now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
-    data = dict(row) if row else {
+    data = SafeWorkspaceDict(dict(row)) if row else SafeWorkspaceDict({
         "id": 1,
         "name": DEFAULT_WORKSPACE_NAME,
         "csv_data": _read_default_csv_bytes(),
-        "file_name": "social_media_marketing_data.csv",
+        "source_file": "social_media_marketing_data.csv",
         "currency": "USD ($)",
         "filters_json": "{}",
         "created_at": now,
         "updated_at": now,
-    }
+    })
     data["csv_data"] = _to_bytes(data.get("csv_data", b""))
     if not data["csv_data"] and data.get("name") == DEFAULT_WORKSPACE_NAME:
         data["csv_data"] = _read_default_csv_bytes()
-    if not data.get("file_name"):
-        data["file_name"] = "social_media_marketing_data.csv"
+    src = data.get("source_file") or "social_media_marketing_data.csv"
+    data["source_file"] = src
+    data["file_name"] = src
+    data["source_name"] = src
     if not data.get("created_at"):
         data["created_at"] = data.get("updated_at") or now
     if not data.get("updated_at"):
@@ -234,7 +254,7 @@ def load_workspace(identifier: Union[int, str, None] = None) -> Dict[str, Any]:
     return data
 
 
-def get_workspace(identifier: Union[int, str, None] = None) -> Dict[str, Any]:
+def get_workspace(identifier: Union[int, str, None] = None) -> SafeWorkspaceDict:
     return load_workspace(identifier)
 
 
@@ -258,19 +278,3 @@ def set_preference(key: str, value: str) -> None:
     init_db()
     with _get_conn() as conn:
         conn.execute(
-            """
-            INSERT INTO preferences (key, value) VALUES (?, ?)
-            ON CONFLICT(key) DO UPDATE SET value = excluded.value
-            """,
-            (key, str(value)),
-        )
-        conn.commit()
-
-
-def get_preference(key: str, default: str = "") -> str:
-    init_db()
-    with _get_conn() as conn:
-        row = conn.execute(
-            "SELECT value FROM preferences WHERE key = ?", (key,)
-        ).fetchone()
-    return str(row["value"]) if row else default
