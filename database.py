@@ -33,10 +33,22 @@ def init_db() -> None:
                 csv_data TEXT NOT NULL,
                 currency TEXT DEFAULT 'USD ($)',
                 filters_json TEXT DEFAULT '{}',
+                created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             )
             """
         )
+        cols = [
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(workspaces)").fetchall()
+        ]
+        if "created_at" not in cols:
+            conn.execute(
+                "ALTER TABLE workspaces ADD COLUMN created_at TEXT DEFAULT '' "
+            )
+            conn.execute(
+                "UPDATE workspaces SET created_at = updated_at WHERE created_at = '' OR created_at IS NULL"
+            )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS preferences (
@@ -51,10 +63,10 @@ def init_db() -> None:
         if not row:
             conn.execute(
                 """
-                INSERT INTO workspaces (name, csv_data, currency, filters_json, updated_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO workspaces (name, csv_data, currency, filters_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (DEFAULT_WORKSPACE_NAME, _read_default_csv(), "USD ($)", "{}", now),
+                (DEFAULT_WORKSPACE_NAME, _read_default_csv(), "USD ($)", "{}", now, now),
             )
         conn.commit()
 
@@ -67,9 +79,15 @@ def list_workspaces() -> List[Dict[str, Any]]:
     init_db()
     with _get_conn() as conn:
         rows = conn.execute(
-            "SELECT id, name, currency, updated_at FROM workspaces ORDER BY id ASC"
+            "SELECT id, name, currency, created_at, updated_at FROM workspaces ORDER BY id ASC"
         ).fetchall()
-    return [dict(r) for r in rows]
+    result = []
+    for r in rows:
+        item = dict(r)
+        if not item.get("created_at"):
+            item["created_at"] = item.get("updated_at", "")
+        result.append(item)
+    return result
 
 
 def get_workspaces() -> List[Dict[str, Any]]:
@@ -92,21 +110,56 @@ def save_workspace(
     with _get_conn() as conn:
         conn.execute(
             """
-            INSERT INTO workspaces (name, csv_data, currency, filters_json, updated_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO workspaces (name, csv_data, currency, filters_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(name) DO UPDATE SET
                 csv_data = excluded.csv_data,
                 currency = excluded.currency,
                 filters_json = excluded.filters_json,
                 updated_at = excluded.updated_at
             """,
-            (clean_name, csv_data, currency, filters_str, now),
+            (clean_name, csv_data, currency, filters_str, now, now),
         )
         conn.commit()
         row = conn.execute(
             "SELECT id FROM workspaces WHERE name = ?", (clean_name,)
         ).fetchone()
     return int(row["id"]) if row else 1
+
+
+def update_workspace(
+    identifier: Union[int, str],
+    name: Optional[str] = None,
+    csv_data: Optional[str] = None,
+    currency: Optional[str] = None,
+    filters: Optional[Dict[str, Any]] = None,
+    **kwargs: Any,
+) -> None:
+    existing = load_workspace(identifier)
+    target_name = (name or existing.get("name") or DEFAULT_WORKSPACE_NAME).strip()
+    target_csv = csv_data if csv_data is not None else existing.get("csv_data", "")
+    target_currency = currency if currency is not None else existing.get("currency", "USD ($)")
+    target_filters = filters if filters is not None else existing.get("filters", {})
+    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+    with _get_conn() as conn:
+        if name and existing.get("id") and target_name != existing.get("name"):
+            conn.execute(
+                """
+                UPDATE workspaces
+                SET name = ?, csv_data = ?, currency = ?, filters_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (target_name, target_csv, target_currency, json.dumps(target_filters), now, existing["id"]),
+            )
+            conn.commit()
+            return
+    save_workspace(
+        name=target_name,
+        csv_data=target_csv,
+        currency=target_currency,
+        filters=target_filters,
+        **kwargs,
+    )
 
 
 def load_workspace(identifier: Union[int, str, None] = None) -> Dict[str, Any]:
@@ -129,14 +182,20 @@ def load_workspace(identifier: Union[int, str, None] = None) -> Dict[str, Any]:
             row = conn.execute(
                 "SELECT * FROM workspaces WHERE name = ?", (DEFAULT_WORKSPACE_NAME,)
             ).fetchone()
+    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
     data = dict(row) if row else {
         "id": 1,
         "name": DEFAULT_WORKSPACE_NAME,
         "csv_data": _read_default_csv(),
         "currency": "USD ($)",
         "filters_json": "{}",
-        "updated_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "created_at": now,
+        "updated_at": now,
     }
+    if not data.get("created_at"):
+        data["created_at"] = data.get("updated_at") or now
+    if not data.get("updated_at"):
+        data["updated_at"] = data["created_at"]
     if not data.get("csv_data") and data.get("name") == DEFAULT_WORKSPACE_NAME:
         data["csv_data"] = _read_default_csv()
     try:
