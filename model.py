@@ -56,6 +56,66 @@ COLUMN_ALIASES = {
     "Actual_Sentiment": ["actual sentiment", "sentiment", "sentiment label", "review sentiment"],
 }
 
+TEXT_COLUMN_HINTS = (
+    "comment", "review", "feedback", "description", "message", "notes",
+    "response", "email body", "free text", "narrative", "reason",
+)
+
+
+def normalize_numeric_series(series: pd.Series) -> pd.Series:
+    """Parse common numeric strings without turning identifiers into measures."""
+    if pd.api.types.is_numeric_dtype(series):
+        return pd.to_numeric(series, errors="coerce").replace([np.inf, -np.inf], np.nan)
+    cleaned = (
+        series.astype("string")
+        .str.replace(r"[$€£₹¥,%\s]", "", regex=True)
+        .str.replace(r"^\((.*)\)$", r"-\1", regex=True)
+    )
+    return pd.to_numeric(cleaned, errors="coerce").replace([np.inf, -np.inf], np.nan)
+
+
+def infer_column_roles(data: pd.DataFrame) -> dict[str, list[str]]:
+    """Infer numeric measures, categorical dimensions, dates, and free text."""
+    roles: dict[str, list[str]] = {
+        "numeric": [],
+        "categorical": [],
+        "date": [],
+        "text": [],
+        "identifier": [],
+    }
+    for column in data.columns:
+        name = str(column)
+        normalized = _normalized_header(name)
+        values = data[column]
+        if (
+            pd.api.types.is_datetime64_any_dtype(values)
+            or any(token in normalized for token in ("date", "time", "timestamp", "month", "year"))
+        ):
+            parsed_dates = pd.to_datetime(values, errors="coerce")
+            if len(values) and parsed_dates.notna().mean() >= 0.65:
+                roles["date"].append(name)
+                continue
+        is_identifier = any(
+            token in normalized for token in ("id", "uuid", "zipcode", "postalcode", "phone")
+        )
+        if is_identifier:
+            roles["identifier"].append(name)
+            continue
+        numeric = normalize_numeric_series(values)
+        if len(values) and numeric.notna().mean() >= 0.75 and numeric.nunique(dropna=True) > 1:
+            roles["numeric"].append(name)
+            continue
+        lowered = name.casefold().replace("_", " ")
+        strings = values.dropna().astype(str)
+        average_length = float(strings.str.len().mean()) if not strings.empty else 0
+        text_hint = any(hint in lowered for hint in TEXT_COLUMN_HINTS)
+        if text_hint or average_length >= 45:
+            roles["text"].append(name)
+            continue
+        if values.nunique(dropna=True) <= min(100, max(20, len(values) * 0.5)):
+            roles["categorical"].append(name)
+    return roles
+
 
 def _normalized_header(value: object) -> str:
     return "".join(character for character in str(value).casefold() if character.isalnum())

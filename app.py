@@ -5,7 +5,6 @@ from __future__ import annotations
 import csv
 import html
 import json
-import hashlib
 import io
 import uuid
 from pathlib import Path
@@ -33,6 +32,7 @@ from model import (
     train_conversion_model,
     train_sentiment_model,
 )
+from universal_engine import analyze_dataset, local_answer, summarize_for_copilot
 
 st.set_page_config(
     page_title="Marketing Intelligence Workbench",
@@ -57,9 +57,12 @@ CURRENCIES = {
 }
 MONETARY_COLUMNS = ["Ad_Spend", "Revenue", "CPC", "CPA/CAC"]
 
-sid = str(st.query_params.get("sid", "")).strip()
-if not sid:
-    sid = uuid.uuid4().hex[:10]
+sid_was_in_url = "sid" in st.query_params
+if not st.session_state.get("sid"):
+    sid_in_url = str(st.query_params.get("sid", "")).strip() if sid_was_in_url else ""
+    st.session_state["sid"] = sid_in_url or uuid.uuid4().hex[:12]
+sid = str(st.session_state["sid"])
+if sid_was_in_url:
     st.query_params["sid"] = sid
 
 try:
@@ -377,6 +380,249 @@ def apply_dimensions(
         & frame["Region"].isin(regions)
     )
     return frame.loc[mask].copy()
+
+
+def render_universal_dashboard(
+    result: dict,
+    currency_label: str,
+    currency_symbol: str,
+    exchange_rate: float,
+    active_workspace_name: str,
+    sid: str,
+) -> None:
+    """Render a domain-neutral dashboard for non-marketing tabular/text files."""
+    data = result["data"]
+    roles = result["roles"]
+    metrics = result["metrics"]
+    st.title("AI & UNSUPERVISED ANALYTICS WORKBENCH")
+    st.caption(
+        f"{result['domain']} · Automatically profiled {len(data):,} records "
+        f"across {len(result['source'].columns):,} source fields."
+    )
+    st.markdown(
+        f"<div class='workspace-ribbon'><span>ACTIVE PROJECT</span><strong>{html.escape(active_workspace_name)}</strong></div>",
+        unsafe_allow_html=True,
+    )
+    tabs = st.tabs(
+        [
+            "Universal Overview",
+            "Patterns & Clusters",
+            "Text Intelligence",
+            "Data Explorer",
+            "AI Analyst Co-Pilot",
+            "About & Credits",
+        ]
+    )
+    with tabs[0]:
+        st.subheader("Automatically profiled metrics")
+        if metrics:
+            metric_columns = st.columns(min(6, len(metrics)))
+            for column, (name, stats) in zip(metric_columns, list(metrics.items())[:6]):
+                unit = (
+                    f"{currency_symbol}{stats['sum'] * exchange_rate:,.2f}"
+                    if any(token in name.casefold() for token in ("salary", "revenue", "spend", "cost", "price", "amount", "sales"))
+                    else f"{stats['sum']:,.2f}"
+                )
+                column.metric(name, unit, f"Mean {stats['mean']:,.2f}")
+            selected_metric = st.selectbox(
+                "Metric for breakdowns",
+                list(metrics),
+                key=f"universal_metric_{sid}_{active_workspace_name}",
+            )
+            st.caption(
+                f"Mean {metrics[selected_metric]['mean']:,.2f} · "
+                f"Median {metrics[selected_metric]['median']:,.2f} · "
+                f"Std dev {metrics[selected_metric]['std']:,.2f}"
+                + (
+                    f" · First-to-last change {metrics[selected_metric]['growth_pct']:+.1f}%"
+                    if metrics[selected_metric]["growth_pct"] is not None
+                    else ""
+                )
+            )
+        else:
+            st.info("No numeric measures were detected; this file is analyzed as a text or categorical corpus.")
+
+        chart_columns = st.columns(2)
+        if roles["categorical"] and roles["numeric"]:
+            dimension, metric = roles["categorical"][0], roles["numeric"][0]
+            grouped = (
+                data.groupby(dimension, dropna=False)[metric]
+                .agg(["mean", "sum", "count"])
+                .nlargest(12, "sum")
+                .reset_index()
+            )
+            with chart_columns[0]:
+                st.subheader(f"{metric} by {dimension}")
+                chart = px.bar(
+                    grouped,
+                    x=dimension,
+                    y="sum",
+                    color=dimension,
+                    color_discrete_sequence=PALETTE,
+                    labels={"sum": f"Sum of {metric}"},
+                )
+                chart.update_layout(template="plotly_white", showlegend=False)
+                st.plotly_chart(chart, width="stretch")
+        if roles["date"] and roles["numeric"]:
+            date_column, metric = roles["date"][0], roles["numeric"][0]
+            trend = (
+                data.dropna(subset=[date_column])
+                .set_index(date_column)[metric]
+                .resample("W")
+                .agg(["sum", "mean"])
+                .reset_index()
+            )
+            with chart_columns[1]:
+                st.subheader(f"{metric} over time")
+                chart = px.line(
+                    trend,
+                    x=date_column,
+                    y="sum",
+                    markers=True,
+                    color_discrete_sequence=PALETTE,
+                )
+                chart.update_layout(template="plotly_white", yaxis_title=f"Sum of {metric}")
+                st.plotly_chart(chart, width="stretch")
+        elif not roles["categorical"] and roles["numeric"]:
+            with chart_columns[0]:
+                st.subheader("Numeric metric distribution")
+                chart = px.histogram(
+                    data,
+                    x=roles["numeric"][0],
+                    color="Cluster_Label" if data["Cluster_Label"].nunique() > 1 else None,
+                    color_discrete_sequence=PALETTE,
+                )
+                chart.update_layout(template="plotly_white")
+                st.plotly_chart(chart, width="stretch")
+
+    with tabs[1]:
+        st.subheader("Unsupervised segments")
+        score = result["silhouette"]
+        st.metric("Silhouette score", f"{score:.3f}" if score is not None else "N/A")
+        if not result["profiles"].empty:
+            left, right = st.columns([1.2, 1])
+            with left:
+                scatter = px.scatter(
+                    data,
+                    x="Projection 1",
+                    y="Projection 2",
+                    color="Cluster_Label",
+                    hover_data=roles["numeric"][:4],
+                    color_discrete_sequence=PALETTE,
+                )
+                scatter.update_layout(template="plotly_white", title="Scaled PCA projection")
+                st.plotly_chart(scatter, width="stretch")
+            with right:
+                st.dataframe(result["profiles"], width="stretch", hide_index=True)
+            for description in result["cluster_descriptions"]:
+                st.markdown(f"- {description}")
+        else:
+            st.info("At least three records and two distinct numeric observations are needed for clustering.")
+        st.subheader("Potential anomalies")
+        if result["anomalies"].empty:
+            st.success("No records were flagged by the automatic anomaly checks.")
+        else:
+            anomaly_columns = [
+                column for column in
+                [*roles["categorical"][:2], *roles["numeric"][:5], "Cluster_Label", "Anomaly_Score"]
+                if column in result["anomalies"]
+            ]
+            st.dataframe(
+                result["anomalies"][anomaly_columns],
+                width="stretch",
+                hide_index=True,
+            )
+
+    with tabs[2]:
+        st.subheader("Text themes & sentiment signals")
+        if roles["text"]:
+            st.caption("Sentiment is estimated from a transparent positive/negative vocabulary; it is not a trained or context-aware judgment.")
+            themes, sentiment = st.columns(2)
+            with themes:
+                keywords = result["text"]["keywords"]
+                if keywords.empty:
+                    st.info("No recurring terms could be extracted.")
+                else:
+                    chart = px.bar(
+                        keywords.sort_values("Score"),
+                        x="Score",
+                        y="Keyword",
+                        orientation="h",
+                        color="Keyword",
+                        color_discrete_sequence=PALETTE,
+                    )
+                    chart.update_layout(template="plotly_white", showlegend=False)
+                    st.plotly_chart(chart, width="stretch")
+            with sentiment:
+                chart = px.pie(
+                    result["text"]["sentiment"],
+                    names="Sentiment",
+                    values="Count",
+                    color_discrete_sequence=PALETTE,
+                    hole=0.45,
+                )
+                chart.update_layout(template="plotly_white")
+                st.plotly_chart(chart, width="stretch")
+        else:
+            st.info("No free-text feedback columns were detected.")
+
+    with tabs[3]:
+        st.subheader("Enriched dataset")
+        st.caption(
+            "Includes inferred cluster labels, anomaly indicators, and scaled projection coordinates."
+        )
+        st.download_button(
+            "Export analyzed data",
+            data=data.to_csv(index=False).encode("utf-8"),
+            file_name="universal_analysis_export.csv",
+            mime="text/csv",
+            key=f"universal_export_{sid}",
+        )
+        st.dataframe(data, width="stretch", hide_index=True)
+        st.subheader("Descriptive statistics")
+        st.dataframe(
+            data.describe(include="all").T.astype("string"),
+            width="stretch",
+        )
+
+    with tabs[4]:
+        st.subheader("AI Analyst Co-Pilot")
+        st.caption("Local answers are grounded in the currently active dataset; no data leaves this session.")
+        quick_prompt = st.selectbox(
+            "Example prompts",
+            [
+                "Summarize the key patterns",
+                "Explain the clusters",
+                "What anomalies should I review?",
+                "Summarize text themes and feedback",
+            ],
+            key=f"universal_quick_prompt_{sid}",
+        )
+        prompt = st.chat_input(
+            "Ask about the detected metrics, segments, anomalies, or text…",
+            key=f"universal_chat_{sid}",
+        )
+        if st.button("Analyze selected prompt", key=f"universal_analyze_{sid}"):
+            prompt = prompt or quick_prompt
+        if prompt:
+            st.markdown(local_answer(prompt, summarize_for_copilot(result)))
+
+    with tabs[5]:
+        st.header("About & Credits")
+        st.markdown("### Developed By Ajhar")
+        st.write(
+            "A domain-agnostic analytics workbench for quickly profiling workforce, "
+            "customer, sales, finance, marketing, and document datasets."
+        )
+        st.markdown(
+            "**Methods:** automatic KPI profiling · scaled K-Means · Isolation Forest "
+            "and Z-score anomaly review · TF-IDF text themes.\n\n"
+            "**Technology:** Python · Streamlit · Pandas · Scikit-learn · Plotly · SQLite"
+        )
+    st.markdown(
+        "<footer class='workbench-footer'><strong>AI & UNSUPERVISED ANALYTICS WORKBENCH</strong><span>Developed By Ajhar</span><span>Python · Streamlit · Scikit-learn · Plotly · SQLite</span></footer>",
+        unsafe_allow_html=True,
+    )
 
 
 def build_copilot_summary(
@@ -984,60 +1230,20 @@ except (
     st.error(f"Could not read the active workspace dataset: {error}")
     st.stop()
 
-suggested_mapping = suggest_column_mapping(raw_data)
-mapping_fingerprint = hashlib.sha256(
-    (source_name + "|" + "|".join(map(str, raw_data.columns))).encode("utf-8")
-).hexdigest()
-if not uploaded_file and active_workspace["mapping_json"]:
-    try:
-        stored_mapping = json.loads(active_workspace["mapping_json"])
-        suggested_mapping.update(
-            {
-                canonical: source
-                for canonical, source in stored_mapping.items()
-                if source is None or source in raw_data.columns
-            }
-        )
-    except (TypeError, json.JSONDecodeError):
-        pass
+universal_result = analyze_dataset(raw_data)
+if universal_result["domain"] != "Marketing Analytics":
+    render_universal_dashboard(
+        universal_result,
+        currency_label,
+        CURRENCIES[currency_label][1],
+        CURRENCIES[currency_label][0],
+        active_workspace["name"],
+        sid,
+    )
+    st.stop()
 
-nonstandard_headers = any(
-    suggested_mapping.get(canonical) != canonical
-    for canonical in suggested_mapping
-) or set(raw_data.columns) != set(suggested_mapping)
+suggested_mapping = suggest_column_mapping(raw_data)
 column_mapping = dict(suggested_mapping)
-if source_name != DATA_PATH.name and nonstandard_headers:
-    with st.expander("Column Mapping Studio", expanded=True):
-        st.caption(
-            "Review the suggested one-to-one mapping. Unmapped fields receive safe defaults; "
-            "select a source column to override any suggestion."
-        )
-        mapping_columns = st.columns(2)
-        raw_headers = list(raw_data.columns)
-        for index, canonical in enumerate(suggested_mapping):
-            options = ["(Generate default)", *raw_headers]
-            suggested_source = suggested_mapping[canonical]
-            default_index = (
-                options.index(suggested_source)
-                if suggested_source in options
-                else 0
-            )
-            selection = mapping_columns[index % 2].selectbox(
-                canonical.replace("_", " "),
-                options,
-                index=default_index,
-                key=f"column_map_{mapping_fingerprint}_{canonical}",
-            )
-            column_mapping[canonical] = (
-                None if selection == "(Generate default)" else selection
-            )
-        if not uploaded_file:
-            try:
-                database.update_workspace(
-                    workspace_id, mapping=column_mapping, session_id=sid
-                )
-            except Exception as error:
-                st.error(f"Could not save the column mapping: {error}")
 
 try:
     source_data, schema_flags = normalize_campaign_data(raw_data, column_mapping)

@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import re
+
 import numpy as np
 import pandas as pd
 from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
+from sklearn.ensemble import IsolationForest
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics import silhouette_score
 from sklearn.preprocessing import StandardScaler
@@ -29,6 +33,163 @@ CLUSTER_FEATURES = [
     "ROAS",
     "ROI (%)",
 ]
+
+UNIVERSAL_PALETTE = [
+    "#2563EB", "#0D9488", "#F59E0B", "#7C3AED", "#EC4899", "#10B981"
+]
+
+
+def cluster_numeric_features(
+    data: pd.DataFrame,
+    numeric_columns: list[str],
+    random_state: int = 42,
+) -> dict:
+    """Cluster any numeric table after scaling, with stable low-row fallbacks."""
+    result = data.copy()
+    usable = [
+        column for column in numeric_columns
+        if column in result and pd.to_numeric(result[column], errors="coerce").nunique() > 1
+    ]
+    result["Cluster_ID"] = -1
+    result["Cluster_Label"] = "Insufficient numeric variation"
+    empty_profiles = pd.DataFrame(columns=["Cluster_ID", "Cluster_Label", "Rows"])
+    if not usable or len(result) < 3:
+        return {
+            "data": result,
+            "features": usable,
+            "profiles": empty_profiles,
+            "silhouette": None,
+            "projection": np.zeros((len(result), 2)),
+        }
+
+    values = result[usable].apply(pd.to_numeric, errors="coerce")
+    values = values.replace([np.inf, -np.inf], np.nan)
+    values = values.fillna(values.median()).fillna(0)
+    scaled = StandardScaler().fit_transform(values)
+    unique_count = np.unique(np.round(scaled, decimals=10), axis=0).shape[0]
+    cluster_count = min(4, len(result) - 1, unique_count)
+    if cluster_count < 2:
+        return {
+            "data": result,
+            "features": usable,
+            "profiles": empty_profiles,
+            "silhouette": None,
+            "projection": np.zeros((len(result), 2)),
+        }
+
+    labels = KMeans(
+        n_clusters=cluster_count, random_state=random_state, n_init=10
+    ).fit_predict(scaled)
+    result["Cluster_ID"] = labels
+    result["Cluster_Label"] = [
+        f"Segment {int(label) + 1}" for label in labels
+    ]
+    profile_values = result.groupby("Cluster_ID", as_index=False)[usable].mean()
+    counts = result.groupby("Cluster_ID").size().rename("Rows")
+    profiles = profile_values.merge(counts, left_on="Cluster_ID", right_index=True)
+    profiles["Cluster_Label"] = profiles["Cluster_ID"].map(
+        lambda value: f"Segment {int(value) + 1}"
+    )
+    silhouette = (
+        float(silhouette_score(scaled, labels))
+        if len(np.unique(labels)) > 1 and len(result) > cluster_count
+        else None
+    )
+    projection = PCA(
+        n_components=2 if scaled.shape[1] > 1 else 1,
+        random_state=random_state,
+    ).fit_transform(scaled)
+    if projection.shape[1] == 1:
+        projection = np.column_stack([projection[:, 0], np.zeros(len(projection))])
+    return {
+        "data": result,
+        "features": usable,
+        "profiles": profiles,
+        "silhouette": silhouette,
+        "projection": projection,
+    }
+
+
+def detect_numeric_anomalies(
+    data: pd.DataFrame,
+    numeric_columns: list[str],
+    random_state: int = 42,
+) -> dict[str, np.ndarray]:
+    """Combine robust per-column Z-scores with multivariate Isolation Forest."""
+    length = len(data)
+    flags = np.zeros(length, dtype=bool)
+    scores = np.zeros(length, dtype=float)
+    usable = [
+        column for column in numeric_columns
+        if column in data and pd.to_numeric(data[column], errors="coerce").nunique() > 1
+    ]
+    if not usable or length < 3:
+        return {"flags": flags, "scores": scores}
+    values = data[usable].apply(pd.to_numeric, errors="coerce")
+    values = values.replace([np.inf, -np.inf], np.nan)
+    values = values.fillna(values.median()).fillna(0)
+    scaled = StandardScaler().fit_transform(values)
+    absolute_z = np.abs(scaled)
+    z_scores = np.max(absolute_z, axis=1)
+    flags |= z_scores >= 3.5
+    scores = z_scores.astype(float)
+    if length >= 5:
+        model = IsolationForest(
+            n_estimators=100,
+            contamination="auto",
+            random_state=random_state,
+        )
+        predictions = model.fit_predict(scaled)
+        isolation_score = -model.score_samples(scaled)
+        isolation_flags = predictions == -1
+        flags |= isolation_flags
+        scores = np.maximum(scores, isolation_score)
+    return {"flags": flags, "scores": scores}
+
+
+def mine_text_themes(
+    data: pd.DataFrame, text_columns: list[str], top_n: int = 15
+) -> dict[str, pd.DataFrame]:
+    """Extract TF-IDF terms and transparent polarity estimates from text fields."""
+    if not text_columns:
+        empty = pd.DataFrame(columns=["Keyword", "Score"])
+        return {
+            "keywords": empty,
+            "sentiment": pd.DataFrame(columns=["Sentiment", "Count"]),
+        }
+    joined = (
+        data[text_columns]
+        .fillna("")
+        .astype(str)
+        .agg(" ".join, axis=1)
+    )
+    keywords = extract_keywords(joined, top_n=top_n)
+    positive = {
+        "good", "great", "excellent", "love", "helpful", "easy",
+        "happy", "recommend", "success", "satisfied",
+    }
+    negative = {
+        "bad", "poor", "slow", "difficult", "issue", "problem",
+        "disappointed", "broken", "late", "unhappy",
+    }
+    sentiments = []
+    for text in joined.astype(str):
+        words = set(re.findall(r"[a-z]+", text.casefold()))
+        positive_hits, negative_hits = len(words & positive), len(words & negative)
+        sentiments.append(
+            "Positive" if positive_hits > negative_hits else
+            "Negative" if negative_hits > positive_hits else "Neutral"
+        )
+    distribution = (
+        pd.Series(sentiments, name="Sentiment")
+        .value_counts()
+        .rename_axis("Sentiment")
+        .reset_index(name="Count")
+    )
+    return {
+        "keywords": keywords,
+        "sentiment": distribution,
+    }
 
 
 def cluster_campaigns(

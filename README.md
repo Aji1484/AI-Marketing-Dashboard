@@ -33,6 +33,7 @@ is not a representation of any real company, customer, or campaign.
 ├── data_mining.py
 ├── generate_sample_data.py
 ├── model.py
+├── universal_engine.py
 ├── README.md
 ├── requirements.txt
 └── social_media_marketing_data.csv
@@ -44,12 +45,17 @@ is not a representation of any real company, customer, or campaign.
   seasonal spend, platform and campaign effects, correlated funnel outcomes,
   sentiment-tagged comments, and a small set of extreme observations.
 - `model.py` validates the source schema, engineers business KPIs, trains the
-  campaign-conversion and sentiment models, and exposes prediction functions.
+  campaign-conversion and sentiment models, and exposes domain-neutral column
+  role inference and numeric coercion.
 - `database.py` stores named analysis workspaces, datasets, currencies, filters,
   and column mappings in a local SQLite database (`workbench.sqlite3`), with
   portable JSON backup and restore support.
 - `data_mining.py` contains scaled K-Means segmentation, CPA/ROAS outlier
-  detection, and TF-IDF keyword extraction.
+  detection, numeric-table clustering, Isolation Forest anomaly detection,
+  and TF-IDF keyword extraction.
+- `universal_engine.py` profiles arbitrary table/document datasets, classifies
+  likely domains, calculates numeric summaries, clusters, anomaly scores, and
+  text themes without requiring marketing-specific columns.
 - `app.py` provides the interactive seven-tab Streamlit analyst experience,
   flexible multi-format ingestion, currency display, workspace management,
   and AI co-pilot.
@@ -84,13 +90,13 @@ as `spend`, `cost`, or `budget`
 for `Ad_Spend`; `views` or `reach` for `Impressions`; `sales`, `purchases`, or
 `leads` for `Conversions`; `channel`, `source`, or `network` for `Platform`;
 and `comment`, `review`, `text`, or `feedback` for `Customer_Comment`. The
-Column Mapping Studio allows suggestions to be confirmed or overridden.
-Missing fields are generated with documented, conservative defaults so
-analysis can continue: generated IDs and dates, `General` categories,
-engagements estimated as clicks × 1.8, spend estimated as clicks × 1.5 when
-absent, conversions estimated as clicks × 5%, and revenue estimated as
-conversions × 100. Text mining and sentiment input are hidden if no usable
-comment column is present.
+headers are mapped automatically without a manual confirmation step. Marketing
+datasets receive conservative defaults for missing canonical fields, including
+generated IDs and dates, `General` categories, engagements estimated as clicks
+× 1.8, spend estimated as clicks × 1.5 when absent, conversions estimated as
+clicks × 5%, and revenue estimated as conversions × 100. Other domains are
+profiled directly from their detected numeric, categorical, date, and text
+columns rather than being forced into a marketing schema.
 
 The dashboard opens directly without a login. The **Workspace / Project
 Manager** starts with a protected `Default Sample Study` and supports creating,
@@ -102,10 +108,11 @@ settings across devices; CSV files can also be restored as new workspaces.
 
 The SQLite database is local to the app's filesystem. Deployments with
 ephemeral storage need a persistent volume to retain workspaces between
-restarts. The app creates a random visitor ID (`sid`) in the URL and scopes
-workspaces and preferences to it. Opening the base URL creates an isolated
-workspace session; sharing a URL that includes `sid` shares access to that
-visitor's workspaces, so treat it like a private access link.
+restarts. The app creates a random visitor ID (`sid`) in Streamlit session
+state. It uses and updates the URL `sid` only when the URL already contains
+one; opening the base URL in a new tab creates a fresh isolated session.
+Sharing a URL that already contains `sid` shares access to that visitor's
+workspaces, so treat it like a private access link.
 
 The currency selector converts display values using fixed illustrative
 exchange rates relative to USD. It is not a live foreign-exchange service;
