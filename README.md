@@ -45,14 +45,14 @@ is not a representation of any real company, customer, or campaign.
   sentiment-tagged comments, and a small set of extreme observations.
 - `model.py` validates the source schema, engineers business KPIs, trains the
   campaign-conversion and sentiment models, and exposes prediction functions.
-- `database.py` stores PBKDF2-HMAC account credentials, per-user uploaded
-  studies, and workspace preferences in a local SQLite database
-  (`workbench.sqlite3`).
+- `database.py` stores named analysis workspaces, datasets, currencies, filters,
+  and column mappings in a local SQLite database (`workbench.sqlite3`), with
+  portable JSON backup and restore support.
 - `data_mining.py` contains scaled K-Means segmentation, CPA/ROAS outlier
   detection, and TF-IDF keyword extraction.
-- `app.py` provides the interactive six-tab Streamlit analyst experience,
-  flexible multi-format ingestion, currency display, saved study history, and
-  AI co-pilot.
+- `app.py` provides the interactive seven-tab Streamlit analyst experience,
+  flexible multi-format ingestion, currency display, workspace management,
+  and AI co-pilot.
 - `.streamlit/config.toml` applies the executive navy and slate theme; Plotly
   charts use a distinct multi-color palette.
 
@@ -92,19 +92,18 @@ absent, conversions estimated as clicks × 5%, and revenue estimated as
 conversions × 100. Text mining and sentiment input are hidden if no usable
 comment column is present.
 
-Create an account or continue in the shared Guest Demo workspace. Passwords
-are stored as salted PBKDF2-HMAC-SHA256 hashes; study history and workspace
-preferences are scoped to the account. Uploaded files are saved in the local
-SQLite study history under the provided study name. The selected dataset,
-currency, and mapping preferences are persisted locally; currency and dataset
-selection are also reflected in URL query parameters. Query parameters do not
-grant access to another account's saved studies.
+The dashboard opens directly without a login. The **Workspace / Project
+Manager** starts with a protected `Default Sample Study` and supports creating,
+switching, renaming, and deleting independent projects. A workspace keeps its
+dataset, currency, filters, and mapping in SQLite. Uploading a dataset only
+replaces the active workspace's data for the current session until saved as a
+new project. Download a workspace JSON backup to carry the dataset and project
+settings across devices; CSV files can also be restored as new workspaces.
 
-The SQLite database is local to the app's filesystem; deployments with
-ephemeral storage need a persistent volume to retain accounts and studies
-between restarts. This built-in login is suitable for a portfolio/demo
-workbench, not a substitute for a production identity provider, HTTPS, account
-recovery, or operational database backups.
+The SQLite database is local to the app's filesystem. Deployments with
+ephemeral storage need a persistent volume to retain workspaces between
+restarts. The active workspace ID is reflected in the URL for convenient
+workspace selection in the current browser.
 
 The currency selector converts display values using fixed illustrative
 exchange rates relative to USD. It is not a live foreign-exchange service;
@@ -202,6 +201,8 @@ constant at the new allocation.
    mined fields plus descriptive statistics.
 6. **AI Analyst Co-Pilot** — quick executive prompts and chat grounded in
    filtered aggregates; uses local Demo Mode when no Gemini key is supplied.
+7. **About & Credits** — project overview, analytics methodology, technology
+   stack, and developer credit.
 
 Sidebar filters apply to dashboard analyses and the CSV export. The export
 includes the filtered source rows, engineered KPIs, four-cluster labels,
