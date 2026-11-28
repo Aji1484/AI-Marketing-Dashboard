@@ -1,8 +1,6 @@
-import json
-import sqlite3
+import json, sqlite3
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
 
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "workbench.sqlite3"
@@ -10,271 +8,142 @@ DEFAULT_CSV_PATH = BASE_DIR / "social_media_marketing_data.csv"
 DEFAULT_WORKSPACE_NAME = "Default Sample Study"
 
 
-class SafeWorkspaceDict(dict):
-    def __getitem__(self, key: str) -> Any:
-        if key in self:
-            return super().__getitem__(key)
-        if key in ("source_file", "file_name", "source_name", "filename"):
+class SafeDict(dict):
+    def __getitem__(self, k):
+        if k in self:
+            return super().__getitem__(k)
+        if k in ("source_file", "file_name", "source_name", "filename"):
             return "social_media_marketing_data.csv"
-        if key in ("csv_data", "data", "raw_bytes"):
-            return b""
-        if key == "filters":
-            return {}
-        return ""
+        if k in ("csv_data", "data", "raw_bytes"):
+            return _default_bytes()
+        return {} if k == "filters" else ""
 
 
-def _get_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+def _conn():
+    c = sqlite3.connect(DB_PATH)
+    c.row_factory = sqlite3.Row
+    return c
 
 
-def _read_default_csv_bytes() -> bytes:
-    if DEFAULT_CSV_PATH.exists():
-        return DEFAULT_CSV_PATH.read_bytes()
-    return b""
+def _default_bytes():
+    return DEFAULT_CSV_PATH.read_bytes() if DEFAULT_CSV_PATH.exists() else b""
 
 
-def _to_bytes(val: Any) -> bytes:
-    if isinstance(val, bytes):
-        return val
-    if isinstance(val, memoryview):
-        return bytes(val)
-    if isinstance(val, str):
-        return val.encode("utf-8", errors="ignore")
-    return b""
+def _to_bytes(v):
+    if isinstance(v, (bytes, memoryview)):
+        return bytes(v)
+    return v.encode("utf-8", errors="ignore") if isinstance(v, str) else b""
 
 
-def init_db() -> None:
+def init_db():
     now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
-    with _get_conn() as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS workspaces (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT UNIQUE NOT NULL,
-                csv_data BLOB NOT NULL,
-                source_file TEXT DEFAULT 'social_media_marketing_data.csv',
-                currency TEXT DEFAULT 'USD ($)',
-                filters_json TEXT DEFAULT '{}',
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            )
-            """
-        )
-        cols = [
-            row["name"]
-            for row in conn.execute("PRAGMA table_info(workspaces)").fetchall()
-        ]
-        if "created_at" not in cols:
-            conn.execute("ALTER TABLE workspaces ADD COLUMN created_at TEXT DEFAULT ''")
-            conn.execute("UPDATE workspaces SET created_at = updated_at WHERE created_at = '' OR created_at IS NULL")
-        if "source_file" not in cols:
-            conn.execute("ALTER TABLE workspaces ADD COLUMN source_file TEXT DEFAULT 'social_media_marketing_data.csv'")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS preferences (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            )
-            """
-        )
-        row = conn.execute(
-            "SELECT id FROM workspaces WHERE name = ?", (DEFAULT_WORKSPACE_NAME,)
-        ).fetchone()
-        if not row:
-            conn.execute(
-                """
-                INSERT INTO workspaces (name, csv_data, source_file, currency, filters_json, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    DEFAULT_WORKSPACE_NAME,
-                    _read_default_csv_bytes(),
-                    "social_media_marketing_data.csv",
-                    "USD ($)",
-                    "{}",
-                    now,
-                    now,
-                ),
-            )
-        conn.commit()
+    with _conn() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS workspaces (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, csv_data BLOB, source_file TEXT, currency TEXT, filters_json TEXT, created_at TEXT, updated_at TEXT)")
+        c.execute("CREATE TABLE IF NOT EXISTS preferences (key TEXT PRIMARY KEY, value TEXT)")
+        cols = [r["name"] for r in c.execute("PRAGMA table_info(workspaces)").fetchall()]
+        for col in ("source_file", "created_at"):
+            if col not in cols:
+                c.execute(f"ALTER TABLE workspaces ADD COLUMN {col} TEXT DEFAULT ''")
+        if not c.execute("SELECT id FROM workspaces WHERE name = ?", (DEFAULT_WORKSPACE_NAME,)).fetchone():
+            c.execute("INSERT INTO workspaces (name, csv_data, source_file, currency, filters_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (DEFAULT_WORKSPACE_NAME, _default_bytes(), "social_media_marketing_data.csv", "USD ($)", "{}", now, now))
+        c.commit()
 
 
-def initialize_database() -> None:
+initialize_database = init_db
+
+
+def list_workspaces():
     init_db()
-
-
-def list_workspaces() -> List[Dict[str, Any]]:
-    init_db()
-    with _get_conn() as conn:
-        rows = conn.execute(
-            "SELECT id, name, source_file, currency, created_at, updated_at FROM workspaces ORDER BY id ASC"
-        ).fetchall()
-    result = []
+    with _conn() as c:
+        rows = c.execute("SELECT * FROM workspaces ORDER BY id ASC").fetchall()
+    out = []
     for r in rows:
-        item = SafeWorkspaceDict(dict(r))
-        if not item.get("created_at"):
-            item["created_at"] = item.get("updated_at", "")
-        src = item.get("source_file") or "social_media_marketing_data.csv"
-        item["source_file"] = src
-        item["file_name"] = src
-        item["source_name"] = src
-        result.append(item)
-    return result
+        d = SafeDict(dict(r))
+        d["created_at"] = d.get("created_at") or d.get("updated_at") or ""
+        d["source_file"] = d.get("source_file") or "social_media_marketing_data.csv"
+        d["file_name"] = d["source_name"] = d["source_file"]
+        out.append(d)
+    return out
 
 
-def get_workspaces() -> List[Dict[str, Any]]:
-    return list_workspaces()
+get_workspaces = list_workspaces
 
 
-def save_workspace(
-    name: str,
-    csv_data: Union[bytes, str] = b"",
-    currency: str = "USD ($)",
-    filters: Optional[Dict[str, Any]] = None,
-    source_file: str = "data.csv",
-    file_name: Optional[str] = None,
-    **kwargs: Any,
-) -> int:
+def save_workspace(name, csv_data=b"", currency="USD ($)", filters=None, source_file="data.csv", file_name=None, **kw):
     init_db()
-    if not csv_data and "df_csv" in kwargs:
-        csv_data = kwargs["df_csv"]
-    raw_bytes = _to_bytes(csv_data)
-    src = file_name or source_file or kwargs.get("source_name") or "data.csv"
+    raw = _to_bytes(csv_data or kw.get("df_csv", b""))
+    src = file_name or source_file or kw.get("source_name") or "data.csv"
     now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
-    filters_str = json.dumps(filters or {})
-    clean_name = name.strip() or DEFAULT_WORKSPACE_NAME
-    with _get_conn() as conn:
-        conn.execute(
-            """
-            INSERT INTO workspaces (name, csv_data, source_file, currency, filters_json, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(name) DO UPDATE SET
-                csv_data = excluded.csv_data,
-                source_file = excluded.source_file,
-                currency = excluded.currency,
-                filters_json = excluded.filters_json,
-                updated_at = excluded.updated_at
-            """,
-            (clean_name, raw_bytes, src, currency, filters_str, now, now),
-        )
-        conn.commit()
-        row = conn.execute(
-            "SELECT id FROM workspaces WHERE name = ?", (clean_name,)
-        ).fetchone()
+    clean = (name or DEFAULT_WORKSPACE_NAME).strip()
+    with _conn() as c:
+        c.execute("INSERT INTO workspaces (name, csv_data, source_file, currency, filters_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET csv_data=excluded.csv_data, source_file=excluded.source_file, currency=excluded.currency, filters_json=excluded.filters_json, updated_at=excluded.updated_at", (clean, raw, src, currency, json.dumps(filters or {}), now, now))
+        c.commit()
+        row = c.execute("SELECT id FROM workspaces WHERE name = ?", (clean,)).fetchone()
     return int(row["id"]) if row else 1
 
 
-def update_workspace(
-    identifier: Union[int, str],
-    name: Optional[str] = None,
-    csv_data: Union[bytes, str, None] = None,
-    currency: Optional[str] = None,
-    filters: Optional[Dict[str, Any]] = None,
-    source_file: Optional[str] = None,
-    file_name: Optional[str] = None,
-    **kwargs: Any,
-) -> None:
-    existing = load_workspace(identifier)
-    target_name = (name or existing.get("name") or DEFAULT_WORKSPACE_NAME).strip()
-    target_bytes = _to_bytes(csv_data) if csv_data is not None else _to_bytes(existing.get("csv_data", b""))
-    target_src = file_name or source_file or kwargs.get("source_name") or existing.get("source_file") or "data.csv"
-    target_currency = currency if currency is not None else existing.get("currency", "USD ($)")
-    target_filters = filters if filters is not None else existing.get("filters", {})
+def update_workspace(identifier, name=None, csv_data=None, currency=None, filters=None, source_file=None, file_name=None, **kw):
+    ex = load_workspace(identifier)
+    t_name = (name or ex.get("name") or DEFAULT_WORKSPACE_NAME).strip()
+    t_bytes = _to_bytes(csv_data) if csv_data is not None else _to_bytes(ex.get("csv_data", b""))
+    t_src = file_name or source_file or kw.get("source_name") or ex.get("source_file") or "data.csv"
+    t_cur = currency if currency is not None else ex.get("currency", "USD ($)")
+    t_flt = filters if filters is not None else ex.get("filters", {})
     now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
-    with _get_conn() as conn:
-        if name and existing.get("id") and target_name != existing.get("name"):
-            conn.execute(
-                """
-                UPDATE workspaces
-                SET name = ?, csv_data = ?, source_file = ?, currency = ?, filters_json = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (target_name, target_bytes, target_src, target_currency, json.dumps(target_filters), now, existing["id"]),
-            )
-            conn.commit()
-            return
-    save_workspace(
-        name=target_name,
-        csv_data=target_bytes,
-        currency=target_currency,
-        filters=target_filters,
-        source_file=target_src,
-        **kwargs,
-    )
+    if name and ex.get("id") and t_name != ex.get("name"):
+        with _conn() as c:
+            c.execute("UPDATE workspaces SET name=?, csv_data=?, source_file=?, currency=?, filters_json=?, updated_at=? WHERE id=?", (t_name, t_bytes, t_src, t_cur, json.dumps(t_flt), now, ex["id"]))
+            c.commit()
+        return
+    save_workspace(t_name, t_bytes, t_cur, t_flt, t_src, **kw)
 
 
-def load_workspace(identifier: Union[int, str, None] = None) -> SafeWorkspaceDict:
+def load_workspace(identifier=None):
     init_db()
-    with _get_conn() as conn:
+    with _conn() as c:
         row = None
-        if isinstance(identifier, int):
-            row = conn.execute(
-                "SELECT * FROM workspaces WHERE id = ?", (identifier,)
-            ).fetchone()
-        elif isinstance(identifier, str) and identifier.strip():
-            row = conn.execute(
-                "SELECT * FROM workspaces WHERE name = ?", (identifier.strip(),)
-            ).fetchone()
-            if not row and identifier.isdigit():
-                row = conn.execute(
-                    "SELECT * FROM workspaces WHERE id = ?", (int(identifier),)
-                ).fetchone()
-        if not row:
-            row = conn.execute(
-                "SELECT * FROM workspaces WHERE name = ?", (DEFAULT_WORKSPACE_NAME,)
-            ).fetchone()
-    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
-    data = SafeWorkspaceDict(dict(row)) if row else SafeWorkspaceDict({
-        "id": 1,
-        "name": DEFAULT_WORKSPACE_NAME,
-        "csv_data": _read_default_csv_bytes(),
-        "source_file": "social_media_marketing_data.csv",
-        "currency": "USD ($)",
-        "filters_json": "{}",
-        "created_at": now,
-        "updated_at": now,
-    })
-    data["csv_data"] = _to_bytes(data.get("csv_data", b""))
-    if not data["csv_data"] and data.get("name") == DEFAULT_WORKSPACE_NAME:
-        data["csv_data"] = _read_default_csv_bytes()
-    src = data.get("source_file") or "social_media_marketing_data.csv"
-    data["source_file"] = src
-    data["file_name"] = src
-    data["source_name"] = src
-    if not data.get("created_at"):
-        data["created_at"] = data.get("updated_at") or now
-    if not data.get("updated_at"):
-        data["updated_at"] = data["created_at"]
-    try:
-        data["filters"] = json.loads(data.get("filters_json") or "{}")
-    except json.JSONDecodeError:
-        data["filters"] = {}
-    return data
-
-
-def get_workspace(identifier: Union[int, str, None] = None) -> SafeWorkspaceDict:
-    return load_workspace(identifier)
-
-
-def delete_workspace(identifier: Union[int, str]) -> None:
-    init_db()
-    with _get_conn() as conn:
         if isinstance(identifier, int) or (isinstance(identifier, str) and identifier.isdigit()):
-            conn.execute(
-                "DELETE FROM workspaces WHERE id = ? AND name != ?",
-                (int(identifier), DEFAULT_WORKSPACE_NAME),
-            )
-        else:
-            conn.execute(
-                "DELETE FROM workspaces WHERE name = ? AND name != ?",
-                (str(identifier), DEFAULT_WORKSPACE_NAME),
-            )
-        conn.commit()
+            row = c.execute("SELECT * FROM workspaces WHERE id = ?", (int(identifier),)).fetchone()
+        elif isinstance(identifier, str) and identifier.strip():
+            row = c.execute("SELECT * FROM workspaces WHERE name = ?", (identifier.strip(),)).fetchone()
+        if not row:
+            row = c.execute("SELECT * FROM workspaces WHERE name = ?", (DEFAULT_WORKSPACE_NAME,)).fetchone()
+    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+    d = SafeDict(dict(row)) if row else SafeDict({"id": 1, "name": DEFAULT_WORKSPACE_NAME, "currency": "USD ($)", "created_at": now, "updated_at": now})
+    d["csv_data"] = _to_bytes(d.get("csv_data", b"")) or _default_bytes()
+    d["source_file"] = d.get("source_file") or "social_media_marketing_data.csv"
+    d["file_name"] = d["source_name"] = d["source_file"]
+    d["created_at"] = d.get("created_at") or d.get("updated_at") or now
+    d["updated_at"] = d.get("updated_at") or d["created_at"]
+    try:
+        d["filters"] = json.loads(d.get("filters_json") or "{}")
+    except Exception:
+        d["filters"] = {}
+    return d
 
 
-def set_preference(key: str, value: str) -> None:
+get_workspace = load_workspace
+
+
+def delete_workspace(identifier):
     init_db()
-    with _get_conn() as conn:
-        conn.execute(
+    with _conn() as c:
+        if isinstance(identifier, int) or (isinstance(identifier, str) and identifier.isdigit()):
+            c.execute("DELETE FROM workspaces WHERE id = ? AND name != ?", (int(identifier), DEFAULT_WORKSPACE_NAME))
+        else:
+            c.execute("DELETE FROM workspaces WHERE name = ? AND name != ?", (str(identifier), DEFAULT_WORKSPACE_NAME))
+        c.commit()
+
+
+def set_preference(key, value):
+    init_db()
+    with _conn() as c:
+        c.execute("INSERT INTO preferences (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
+        c.commit()
+
+
+def get_preference(key, default=""):
+    init_db()
+    with _conn() as c:
+        row = c.execute("SELECT value FROM preferences WHERE key = ?", (key,)).fetchone()
+    return str(row["value"]) if row else default
