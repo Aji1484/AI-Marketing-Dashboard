@@ -4,7 +4,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-DB_PATH = Path(__file__).resolve().parent / "workbench.sqlite3"
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = BASE_DIR / "workbench.sqlite3"
+DEFAULT_CSV_PATH = BASE_DIR / "social_media_marketing_data.csv"
+DEFAULT_WORKSPACE_NAME = "Default Sample Study"
 
 
 def _get_conn() -> sqlite3.Connection:
@@ -13,7 +16,14 @@ def _get_conn() -> sqlite3.Connection:
     return conn
 
 
+def _read_default_csv() -> str:
+    if DEFAULT_CSV_PATH.exists():
+        return DEFAULT_CSV_PATH.read_text(encoding="utf-8", errors="ignore")
+    return ""
+
+
 def init_db() -> None:
+    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
     with _get_conn() as conn:
         conn.execute(
             """
@@ -35,6 +45,17 @@ def init_db() -> None:
             )
             """
         )
+        row = conn.execute(
+            "SELECT id FROM workspaces WHERE name = ?", (DEFAULT_WORKSPACE_NAME,)
+        ).fetchone()
+        if not row:
+            conn.execute(
+                """
+                INSERT INTO workspaces (name, csv_data, currency, filters_json, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (DEFAULT_WORKSPACE_NAME, _read_default_csv(), "USD ($)", "{}", now),
+            )
         conn.commit()
 
 
@@ -46,7 +67,7 @@ def list_workspaces() -> List[Dict[str, Any]]:
     init_db()
     with _get_conn() as conn:
         rows = conn.execute(
-            "SELECT id, name, currency, updated_at FROM workspaces ORDER BY updated_at DESC"
+            "SELECT id, name, currency, updated_at FROM workspaces ORDER BY id ASC"
         ).fetchall()
     return [dict(r) for r in rows]
 
@@ -92,6 +113,8 @@ def load_workspace(name: str) -> Optional[Dict[str, Any]]:
     if not row:
         return None
     data = dict(row)
+    if not data.get("csv_data") and name == DEFAULT_WORKSPACE_NAME:
+        data["csv_data"] = _read_default_csv()
     try:
         data["filters"] = json.loads(data.get("filters_json") or "{}")
     except json.JSONDecodeError:
@@ -104,6 +127,8 @@ def get_workspace(name: str) -> Optional[Dict[str, Any]]:
 
 
 def delete_workspace(name: str) -> None:
+    if name == DEFAULT_WORKSPACE_NAME:
+        return
     init_db()
     with _get_conn() as conn:
         conn.execute("DELETE FROM workspaces WHERE name = ?", (name,))
